@@ -1,4 +1,10 @@
 const TOKEN_STORAGE_KEY = "abiye_agent_access_key";
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${API_BASE_URL}${path}`;
+}
 
 export function getAccessKey(): string {
   try {
@@ -33,7 +39,7 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const res = await fetch(input, { ...init, headers });
+  const res = await fetch(apiUrl(input), { ...init, headers });
   if (res.status === 401) {
     throw new UnauthorizedError();
   }

@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
-import { apiFetch, getAccessKey, setAccessKey, UnauthorizedError } from "./api";
+import { apiFetch, apiUrl, getAccessKey, setAccessKey, UnauthorizedError } from "./api";
 import AgentChatView from "./components/AgentChatView";
 import AuditLogsView from "./components/AuditLogsView";
 import BrandMark from "./components/BrandMark";
@@ -148,7 +148,7 @@ export default function App() {
   useEffect(() => {
     async function bootstrap() {
       try {
-        const res = await fetch("/api/health");
+        const res = await fetch(apiUrl("/api/health"));
         if (res.ok) {
           const data = await res.json();
           if (data.auth_required && !getAccessKey()) {

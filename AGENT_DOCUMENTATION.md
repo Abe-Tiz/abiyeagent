@@ -93,7 +93,8 @@ abiye-agent/
 ├── Dockerfile                  # Single multi-stage Node 22 + Python 3.12-slim container
 ├── .dockerignore               # Excludes .env, .venv, *.db, node_modules, tests
 ├── docker-compose.yml          # One-command self-hosted deployment with /data volume
-├── render.yaml                 # Render Blueprint configuration
+├── netlify.toml                # Netlify frontend build, security headers & /api/* proxy
+├── render.yaml                 # Optional backend Docker Blueprint configuration
 ├── README.md                   # Quick-start and deployment commands
 └── AGENT_DOCUMENTATION.md      # This file (always updated on every change)
 ```
@@ -235,6 +236,11 @@ When `APP_ACCESS_KEY` is set, every endpoint except `GET /api/health` requires `
 ---
 
 ## 10. Changelog
+
+### v0.10 — Netlify Frontend Deployment Config (2026-12-25)
+- Added `netlify.toml` at repo root to build and publish `frontend/dist` on Netlify with Node 22, security headers, SPA fallback, and `/api/*` proxy redirect to your deployed FastAPI backend.
+- Added optional `VITE_API_BASE_URL` / `apiUrl()` helper in `frontend/src/api.ts` (defaults to same-origin `""`, so Docker, Vite dev proxy, and Netlify proxy all work with zero changes).
+- Note: Netlify hosts the static React frontend only; the Python FastAPI + SQLite backend still runs in Docker (e.g., Railway, Fly.io, Render, or a VPS).
 
 ### v0.9 — GitHub Actions CI & Render CD Blueprint (2026-12-25)
 - Added `.github/workflows/ci.yml` running backend unit tests (`unittest`), frontend TypeScript + Vite build, and a production Docker image check on every push and PR to `main`.
