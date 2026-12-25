@@ -3,6 +3,9 @@ services:
     name: abiye-agent
     runtime: docker
     plan: free
+    region: frankfurt
+    branch: main
+    autoDeploy: true
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     envVars:
@@ -10,13 +13,23 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
+      - key: LOG_LEVEL
+        value: INFO
       - key: APP_ACCESS_KEY
         generateValue: true
       - key: DB_PATH
         value: /data/abiye_agent.db
-      # Note: Render free tier has ephemeral storage.
-      # For persistent SQLite history & briefs across deploys,
-      # upgrade to a Starter plan and uncomment the disk block below:
+      # Optional: Add any of these in Render Dashboard -> Environment
+      # - key: OPENAI_API_KEY
+      #   sync: false
+      # - key: DEEPSEEK_API_KEY
+      #   sync: false
+      # - key: ANTHROPIC_API_KEY
+      #   sync: false
+
+      # Note: Render free tier resets local disk on redeploy/restart.
+      # For persistent SQLite briefs, chats & audit logs across deploys,
+      # change plan: starter above and uncomment the disk block below:
     # disk:
     #   name: abiye-data
     #   mountPath: /data

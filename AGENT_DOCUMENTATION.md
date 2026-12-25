@@ -87,6 +87,9 @@ abiye-agent/
 │           ├── AuditLogsView.tsx  # Read-only Security & Activity audit log viewer
 │           ├── BriefCard.tsx      # Editorial brief card with Ask in chat & Deep dive
 │           └── SourcesModal.tsx   # Add, pause/resume, and remove RSS/search sources
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # GitHub Actions CI (backend tests, frontend build, Docker check)
 ├── Dockerfile                  # Single multi-stage Node 22 + Python 3.12-slim container
 ├── .dockerignore               # Excludes .env, .venv, *.db, node_modules, tests
 ├── docker-compose.yml          # One-command self-hosted deployment with /data volume
@@ -232,6 +235,10 @@ When `APP_ACCESS_KEY` is set, every endpoint except `GET /api/health` requires `
 ---
 
 ## 10. Changelog
+
+### v0.9 — GitHub Actions CI & Render CD Blueprint (2026-12-25)
+- Added `.github/workflows/ci.yml` running backend unit tests (`unittest`), frontend TypeScript + Vite build, and a production Docker image check on every push and PR to `main`.
+- Enhanced `render.yaml` with `branch: main`, `autoDeploy: true`, `region: frankfurt`, `LOG_LEVEL: INFO`, and commented optional provider key slots (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`).
 
 ### v0.8 — Full Project Rename to Abiye Agent (2026-12-25)
 - Renamed package, Docker service/image/container/volume, Render config, logger namespace, localStorage keys, default DB path, and test class from `intel-agent` / `intel_agent` / `intel.db` to **`abiye-agent`** / **`abiye_agent`** / **`abiye_agent.db`** / **`abiye_data`**.
