@@ -6,6 +6,13 @@ load_dotenv()
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "abiye_agent.db"
 
+PROVIDER_ENV_MAP = {
+    "gemini": "GEMINI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY",
+}
+
 
 def get_db_path() -> Path:
     return Path(os.getenv("DB_PATH", str(DEFAULT_DB_PATH)))
@@ -16,8 +23,36 @@ def get_allowed_origins() -> list[str]:
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 
-def get_access_key() -> str:
-    return os.getenv("APP_ACCESS_KEY", "").strip()
+def get_allow_registration() -> bool:
+    return os.getenv("ALLOW_REGISTRATION", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_session_ttl_days() -> int:
+    try:
+        val = int(os.getenv("SESSION_TTL_DAYS", "14"))
+        return max(1, min(val, 90))
+    except ValueError:
+        return 14
+
+
+def get_encryption_key() -> str:
+    return os.getenv("ENCRYPTION_KEY", "").strip()
+
+
+def get_daily_quota(action: str) -> int:
+    env_map = {
+        "research": ("DAILY_RESEARCH_QUOTA", 20),
+        "sync": ("DAILY_SYNC_QUOTA", 5),
+        "deep_dive": ("DAILY_DEEP_DIVE_QUOTA", 10),
+    }
+    env_name, default_val = env_map.get(action, ("", 0))
+    if not env_name:
+        return 0
+    try:
+        val = int(os.getenv(env_name, str(default_val)))
+        return max(0, val)
+    except ValueError:
+        return default_val
 
 
 def get_log_level() -> str:
@@ -30,24 +65,12 @@ def get_default_model() -> str:
 
 
 def get_provider_key(provider: str) -> str:
-    env_map = {
-        "gemini": "GEMINI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openai": "OPENAI_API_KEY",
-        "deepseek": "DEEPSEEK_API_KEY",
-    }
-    env_name = env_map.get(provider, "")
+    env_name = PROVIDER_ENV_MAP.get(provider, "")
     return os.getenv(env_name, "").strip() if env_name else ""
 
 
 def get_provider_env_name(provider: str) -> str:
-    env_map = {
-        "gemini": "GEMINI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "openai": "OPENAI_API_KEY",
-        "deepseek": "DEEPSEEK_API_KEY",
-    }
-    return env_map.get(provider, "")
+    return PROVIDER_ENV_MAP.get(provider, "")
 
 
 def resolve_static_dir() -> Path | None:

@@ -224,8 +224,8 @@ def fetch_cisa_kev(limit: int = 6) -> list[dict[str, Any]]:
     return items
 
 
-def fetch_all_sources() -> list[dict[str, Any]]:
-    sources = list_sources(enabled_only=True)
+def fetch_all_sources(user_id: int | None = None) -> list[dict[str, Any]]:
+    sources = list_sources(user_id=user_id, enabled_only=True)
     collected: list[dict[str, Any]] = []
     with httpx.Client(timeout=TIMEOUT, headers=HEADERS, follow_redirects=True) as client:
         for src in sources:

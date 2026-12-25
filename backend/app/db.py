@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,10 @@ DEFAULT_SOURCES: list[dict[str, str]] = [
 ]
 
 
+def _utc_now_str() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def get_conn() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
@@ -73,12 +78,84 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {
+        row["name"]
+        for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    }
+
+
 def init_db() -> None:
     with get_conn() as conn:
+        # --- Users & Sessions ---
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user', 'admin')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                last_login_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
+
+        # --- BYOK Encrypted API Keys ---
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                provider TEXT NOT NULL CHECK(provider IN ('gemini', 'openai', 'deepseek', 'anthropic')),
+                encrypted_key TEXT NOT NULL,
+                key_hint TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(user_id, provider),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+
+        # --- Daily Usage Tracking (Quotas) ---
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('research', 'sync', 'deep_dive')),
+                model TEXT,
+                used_byok INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_user_action_date ON usage_logs(user_id, action, created_at)"
+        )
+
+        # --- Briefs (NULL user_id = shared global feed; set user_id = private research brief) ---
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS briefs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
                 url_hash TEXT UNIQUE NOT NULL,
                 title TEXT NOT NULL,
                 url TEXT NOT NULL,
@@ -89,46 +166,104 @@ def init_db() -> None:
                 career_takeaway TEXT NOT NULL,
                 relevance_score INTEGER NOT NULL,
                 bookmarked INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             )
             """
         )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_briefs_domain ON briefs(domain)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_briefs_score ON briefs(relevance_score DESC)"
-        )
+        brief_cols = _table_columns(conn, "briefs")
+        if "user_id" not in brief_cols:
+            conn.execute("ALTER TABLE briefs ADD COLUMN user_id INTEGER")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_domain ON briefs(domain)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_score ON briefs(relevance_score DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_user ON briefs(user_id)")
+
+        # --- Per-User Bookmarks on Shared & Private Briefs ---
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS sources (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                source_type TEXT NOT NULL CHECK(source_type IN ('rss', 'search_query')),
-                value TEXT UNIQUE NOT NULL,
-                domain TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            CREATE TABLE IF NOT EXISTS user_briefs (
+                user_id INTEGER NOT NULL,
+                brief_id INTEGER NOT NULL,
+                bookmarked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (user_id, brief_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
             )
             """
         )
+
+        # --- Sources (NULL user_id = global default feed; set user_id = user custom source) ---
+        sources_exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='sources'"
+        ).fetchone()
+        if not sources_exists:
+            conn.execute(
+                """
+                CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER,
+                    name TEXT NOT NULL,
+                    source_type TEXT NOT NULL CHECK(source_type IN ('rss', 'search_query')),
+                    value TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                )
+                """
+            )
+        else:
+            src_cols = _table_columns(conn, "sources")
+            if "user_id" not in src_cols:
+                # Rebuild table so global `UNIQUE(value)` becomes partial indexes per scope
+                conn.execute(
+                    """
+                    CREATE TABLE sources_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER,
+                        name TEXT NOT NULL,
+                        source_type TEXT NOT NULL CHECK(source_type IN ('rss', 'search_query')),
+                        value TEXT NOT NULL,
+                        domain TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO sources_new (id, user_id, name, source_type, value, domain, enabled, created_at)
+                    SELECT id, NULL, name, source_type, value, domain, enabled, created_at FROM sources
+                    """
+                )
+                conn.execute("DROP TABLE sources")
+                conn.execute("ALTER TABLE sources_new RENAME TO sources")
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_global_val ON sources(value) WHERE user_id IS NULL"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_user_val ON sources(user_id, value) WHERE user_id IS NOT NULL"
+        )
+
+        # --- Conversations ---
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
                 title TEXT NOT NULL,
                 domain_focus TEXT NOT NULL DEFAULT 'all',
                 model TEXT,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             )
             """
         )
-        # Idempotent migration for existing databases created before `model` column
-        conv_cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
-        }
+        conv_cols = _table_columns(conn, "conversations")
         if "model" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN model TEXT")
         else:
@@ -139,6 +274,11 @@ def init_db() -> None:
                 WHERE model IN ('gemini-2.5-pro', 'gemini-2.5-flash')
                 """
             )
+        if "user_id" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN user_id INTEGER")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id, updated_at DESC)")
+
+        # --- Messages ---
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -155,10 +295,13 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id)"
         )
+
+        # --- Audit Logs ---
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
                 request_id TEXT,
                 event_type TEXT NOT NULL,
                 severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info', 'warning', 'error')),
@@ -173,21 +316,28 @@ def init_db() -> None:
             )
             """
         )
+        audit_cols = _table_columns(conn, "audit_logs")
+        if "user_id" not in audit_cols:
+            conn.execute("ALTER TABLE audit_logs ADD COLUMN user_id INTEGER")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC, id DESC)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_audit_logs_event ON audit_logs(event_type)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)"
+        )
 
-        existing = conn.execute("SELECT COUNT(*) AS cnt FROM sources").fetchone()["cnt"]
+        # Seed default global sources if empty
+        existing = conn.execute("SELECT COUNT(*) AS cnt FROM sources WHERE user_id IS NULL").fetchone()["cnt"]
         if existing == 0:
-            logger.info("Seeding default sources | count=%d", len(DEFAULT_SOURCES))
+            logger.info("Seeding default global sources | count=%d", len(DEFAULT_SOURCES))
             for src in DEFAULT_SOURCES:
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO sources (name, source_type, value, domain, enabled)
-                    VALUES (?, ?, ?, ?, 1)
+                    INSERT OR IGNORE INTO sources (user_id, name, source_type, value, domain, enabled)
+                    VALUES (NULL, ?, ?, ?, ?, 1)
                     """,
                     (src["name"], src["source_type"], src["value"], src["domain"]),
                 )
@@ -200,6 +350,191 @@ def init_db() -> None:
                 WHERE value = 'https://rsshub.app/huggingface/daily-papers'
                 """
             )
+
+
+# --- Users & Sessions CRUD ---
+
+
+def count_users() -> int:
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+
+
+def create_user(email: str, password_hash: str, display_name: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        is_first = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"] == 0
+        role = "admin" if is_first else "user"
+        cur = conn.execute(
+            """
+            INSERT INTO users (email, password_hash, display_name, role)
+            VALUES (?, ?, ?, ?)
+            """,
+            (email, password_hash, display_name.strip(), role),
+        )
+        user_id = cur.lastrowid
+        # Adopt any pre-multi-user legacy conversations & bookmarks for the first admin account
+        if is_first:
+            conn.execute("UPDATE conversations SET user_id = ? WHERE user_id IS NULL", (user_id,))
+            conn.execute("UPDATE audit_logs SET user_id = ? WHERE user_id IS NULL", (user_id,))
+            legacy_bm = conn.execute("SELECT id FROM briefs WHERE bookmarked = 1").fetchall()
+            for row in legacy_bm:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user_briefs (user_id, brief_id, bookmarked) VALUES (?, ?, 1)",
+                    (user_id, row["id"]),
+                )
+        row = conn.execute(
+            "SELECT id, email, display_name, role, created_at, last_login_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row)
+
+
+def get_user_by_email(email: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE email = ?", (email,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_user_by_id(user_id: int) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, email, display_name, role, created_at, last_login_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def touch_user_login(user_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET last_login_at = datetime('now') WHERE id = ?",
+            (user_id,),
+        )
+
+
+def create_session(user_id: int, token_hash: str, expires_at: str) -> None:
+    with get_conn() as conn:
+        # Opportunistic cleanup of expired sessions
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (_utc_now_str(),))
+        conn.execute(
+            """
+            INSERT INTO sessions (user_id, token_hash, expires_at)
+            VALUES (?, ?, ?)
+            """,
+            (user_id, token_hash, expires_at),
+        )
+
+
+def get_user_by_session_hash(token_hash: str) -> dict[str, Any] | None:
+    now_str = _utc_now_str()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT u.id, u.email, u.display_name, u.role, u.created_at, u.last_login_at
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ?
+            """,
+            (token_hash, now_str),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_session(token_hash: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+
+# --- BYOK API Keys ---
+
+
+def upsert_user_api_key(user_id: int, provider: str, encrypted_key: str, key_hint: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_api_keys (user_id, provider, encrypted_key, key_hint, updated_at)
+            VALUES (?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(user_id, provider) DO UPDATE SET
+                encrypted_key = excluded.encrypted_key,
+                key_hint = excluded.key_hint,
+                updated_at = datetime('now')
+            """,
+            (user_id, provider, encrypted_key, key_hint),
+        )
+        row = conn.execute(
+            "SELECT provider, key_hint, updated_at FROM user_api_keys WHERE user_id = ? AND provider = ?",
+            (user_id, provider),
+        ).fetchone()
+    return dict(row)
+
+
+def list_user_api_keys(user_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT provider, key_hint, updated_at
+            FROM user_api_keys
+            WHERE user_id = ?
+            ORDER BY provider ASC
+            """,
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_user_api_key_row(user_id: int, provider: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT provider, encrypted_key, key_hint, updated_at
+            FROM user_api_keys
+            WHERE user_id = ? AND provider = ?
+            """,
+            (user_id, provider),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def delete_user_api_key(user_id: int, provider: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM user_api_keys WHERE user_id = ? AND provider = ?",
+            (user_id, provider),
+        )
+    return cur.rowcount > 0
+
+
+# --- Daily Usage Quotas ---
+
+
+def record_usage(user_id: int, action: str, model: str | None = None, used_byok: bool = False) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO usage_logs (user_id, action, model, used_byok)
+            VALUES (?, ?, ?, ?)
+            """,
+            (user_id, action, model, 1 if used_byok else 0),
+        )
+
+
+def count_daily_server_usage(user_id: int, action: str) -> int:
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM usage_logs
+            WHERE user_id = ? AND action = ? AND used_byok = 0 AND created_at >= ?
+            """,
+            (user_id, action, f"{today_prefix} 00:00:00"),
+        ).fetchone()
+    return row["cnt"] if row else 0
+
+
+# --- Briefs (Shared Global Feed + Per-User Bookmarks & Private Briefs) ---
 
 
 def hash_url(url: str) -> str:
@@ -230,18 +565,20 @@ def filter_unseen(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item, h in zip(deduped, hashes) if h not in seen]
 
 
-def save_briefs(briefs: list[dict[str, Any]]) -> int:
+def save_briefs(briefs: list[dict[str, Any]], user_id: int | None = None) -> int:
+    """Save briefs. Pass user_id=None for shared global feed items."""
     inserted = 0
     with get_conn() as conn:
         for b in briefs:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO briefs (
-                    url_hash, title, url, source, domain,
+                    user_id, url_hash, title, url, source, domain,
                     published_at, summary, career_takeaway, relevance_score
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    user_id,
                     hash_url(b["url"]),
                     b["title"],
                     b["url"],
@@ -258,40 +595,43 @@ def save_briefs(briefs: list[dict[str, Any]]) -> int:
 
 
 def list_briefs(
+    user_id: int,
     domain: str | None = None,
     bookmarked_only: bool = False,
     query: str | None = None,
     min_score: int = 1,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    params: list[Any] = []
+    clauses: list[str] = ["(b.user_id IS NULL OR b.user_id = ?)"]
+    params: list[Any] = [user_id, user_id]
     if domain and domain != "all":
-        clauses.append("domain = ?")
+        clauses.append("b.domain = ?")
         params.append(domain)
     if bookmarked_only:
-        clauses.append("bookmarked = 1")
+        clauses.append("COALESCE(ub.bookmarked, 0) = 1")
     if min_score > 1:
-        clauses.append("relevance_score >= ?")
+        clauses.append("b.relevance_score >= ?")
         params.append(min_score)
     if query and query.strip():
         like = f"%{query.strip()}%"
         clauses.append(
-            "(title LIKE ? OR summary LIKE ? OR career_takeaway LIKE ? OR source LIKE ?)"
+            "(b.title LIKE ? OR b.summary LIKE ? OR b.career_takeaway LIKE ? OR b.source LIKE ?)"
         )
         params.extend([like, like, like, like])
 
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where = f"WHERE {' AND '.join(clauses)}"
     params.append(limit)
     with get_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, title, url, source, domain, published_at,
-                   summary, career_takeaway, relevance_score,
-                   bookmarked, created_at
-            FROM briefs
+            SELECT b.id, b.user_id, b.title, b.url, b.source, b.domain, b.published_at,
+                   b.summary, b.career_takeaway, b.relevance_score,
+                   COALESCE(ub.bookmarked, 0) AS bookmarked,
+                   b.created_at
+            FROM briefs b
+            LEFT JOIN user_briefs ub ON ub.brief_id = b.id AND ub.user_id = ?
             {where}
-            ORDER BY created_at DESC, relevance_score DESC
+            ORDER BY b.created_at DESC, b.relevance_score DESC
             LIMIT ?
             """,
             params,
@@ -299,59 +639,101 @@ def list_briefs(
     return [dict(r) for r in rows]
 
 
-def get_brief(brief_id: int) -> dict[str, Any] | None:
+def get_brief(brief_id: int, user_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT id, title, url, source, domain, published_at,
-                   summary, career_takeaway, relevance_score,
-                   bookmarked, created_at
-            FROM briefs
-            WHERE id = ?
+            SELECT b.id, b.user_id, b.title, b.url, b.source, b.domain, b.published_at,
+                   b.summary, b.career_takeaway, b.relevance_score,
+                   COALESCE(ub.bookmarked, 0) AS bookmarked,
+                   b.created_at
+            FROM briefs b
+            LEFT JOIN user_briefs ub ON ub.brief_id = b.id AND ub.user_id = ?
+            WHERE b.id = ? AND (b.user_id IS NULL OR b.user_id = ?)
             """,
-            (brief_id,),
+            (user_id, brief_id, user_id),
         ).fetchone()
     return dict(row) if row else None
 
 
-def delete_brief(brief_id: int) -> bool:
+def delete_brief(brief_id: int, user_id: int, is_admin: bool = False) -> bool:
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM briefs WHERE id = ?", (brief_id,))
+        if is_admin:
+            cur = conn.execute(
+                "DELETE FROM briefs WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+                (brief_id, user_id),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM briefs WHERE id = ? AND user_id = ?",
+                (brief_id, user_id),
+            )
     return cur.rowcount > 0
 
 
-def toggle_bookmark(brief_id: int) -> dict[str, Any] | None:
+def toggle_bookmark(brief_id: int, user_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT bookmarked FROM briefs WHERE id = ?", (brief_id,)
+        brief = conn.execute(
+            "SELECT id FROM briefs WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+            (brief_id, user_id),
         ).fetchone()
-        if not row:
+        if not brief:
             return None
-        new_val = 0 if row["bookmarked"] else 1
+        existing = conn.execute(
+            "SELECT bookmarked FROM user_briefs WHERE user_id = ? AND brief_id = ?",
+            (user_id, brief_id),
+        ).fetchone()
+        new_val = 0 if (existing and existing["bookmarked"]) else 1
         conn.execute(
-            "UPDATE briefs SET bookmarked = ? WHERE id = ?",
-            (new_val, brief_id),
+            """
+            INSERT INTO user_briefs (user_id, brief_id, bookmarked)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, brief_id) DO UPDATE SET bookmarked = excluded.bookmarked
+            """,
+            (user_id, brief_id, new_val),
         )
         updated = conn.execute(
-            "SELECT * FROM briefs WHERE id = ?", (brief_id,)
+            """
+            SELECT b.id, b.user_id, b.title, b.url, b.source, b.domain, b.published_at,
+                   b.summary, b.career_takeaway, b.relevance_score,
+                   COALESCE(ub.bookmarked, 0) AS bookmarked,
+                   b.created_at
+            FROM briefs b
+            LEFT JOIN user_briefs ub ON ub.brief_id = b.id AND ub.user_id = ?
+            WHERE b.id = ?
+            """,
+            (user_id, brief_id),
         ).fetchone()
     return dict(updated) if updated else None
 
 
-def get_stats() -> dict[str, Any]:
+def get_stats(user_id: int) -> dict[str, Any]:
     with get_conn() as conn:
-        total = conn.execute("SELECT COUNT(*) AS cnt FROM briefs").fetchone()["cnt"]
+        total = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM briefs WHERE user_id IS NULL OR user_id = ?",
+            (user_id,),
+        ).fetchone()["cnt"]
         bookmarked = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM briefs WHERE bookmarked = 1"
+            """
+            SELECT COUNT(*) AS cnt
+            FROM user_briefs ub
+            JOIN briefs b ON b.id = ub.brief_id
+            WHERE ub.user_id = ? AND ub.bookmarked = 1
+              AND (b.user_id IS NULL OR b.user_id = ?)
+            """,
+            (user_id, user_id),
         ).fetchone()["cnt"]
         high_priority = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM briefs WHERE relevance_score >= 4"
+            "SELECT COUNT(*) AS cnt FROM briefs WHERE (user_id IS NULL OR user_id = ?) AND relevance_score >= 4",
+            (user_id,),
         ).fetchone()["cnt"]
         sources_enabled = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM sources WHERE enabled = 1"
+            "SELECT COUNT(*) AS cnt FROM sources WHERE (user_id IS NULL OR user_id = ?) AND enabled = 1",
+            (user_id,),
         ).fetchone()["cnt"]
         domain_rows = conn.execute(
-            "SELECT domain, COUNT(*) AS cnt FROM briefs GROUP BY domain"
+            "SELECT domain, COUNT(*) AS cnt FROM briefs WHERE user_id IS NULL OR user_id = ? GROUP BY domain",
+            (user_id,),
         ).fetchall()
     by_domain = {r["domain"]: r["cnt"] for r in domain_rows}
     return {
@@ -363,28 +745,47 @@ def get_stats() -> dict[str, Any]:
     }
 
 
-def list_sources(enabled_only: bool = False) -> list[dict[str, Any]]:
-    where = "WHERE enabled = 1" if enabled_only else ""
+# --- Sources (Global Defaults + Per-User Custom Sources) ---
+
+
+def list_sources(user_id: int | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if user_id is None:
+        clauses.append("user_id IS NULL")
+    else:
+        clauses.append("(user_id IS NULL OR user_id = ?)")
+        params.append(user_id)
+    if enabled_only:
+        clauses.append("enabled = 1")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, name, source_type, value, domain, enabled, created_at
+            SELECT id, user_id, name, source_type, value, domain, enabled, created_at
             FROM sources
             {where}
-            ORDER BY id ASC
-            """
+            ORDER BY CASE WHEN user_id IS NULL THEN 0 ELSE 1 END, id ASC
+            """,
+            params,
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def add_source(name: str, source_type: str, value: str, domain: str) -> dict[str, Any]:
+def add_source(
+    name: str,
+    source_type: str,
+    value: str,
+    domain: str,
+    user_id: int | None = None,
+) -> dict[str, Any]:
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO sources (name, source_type, value, domain, enabled)
-            VALUES (?, ?, ?, ?, 1)
+            INSERT INTO sources (user_id, name, source_type, value, domain, enabled)
+            VALUES (?, ?, ?, ?, ?, 1)
             """,
-            (name.strip(), source_type, value.strip(), domain),
+            (user_id, name.strip(), source_type, value.strip(), domain),
         )
         row = conn.execute(
             "SELECT * FROM sources WHERE id = ?", (cur.lastrowid,)
@@ -392,11 +793,18 @@ def add_source(name: str, source_type: str, value: str, domain: str) -> dict[str
     return dict(row)
 
 
-def toggle_source(source_id: int) -> dict[str, Any] | None:
+def toggle_source(source_id: int, user_id: int, is_admin: bool = False) -> dict[str, Any] | None:
     with get_conn() as conn:
-        row = conn.execute(
-            "SELECT enabled FROM sources WHERE id = ?", (source_id,)
-        ).fetchone()
+        if is_admin:
+            row = conn.execute(
+                "SELECT enabled FROM sources WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+                (source_id, user_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT enabled FROM sources WHERE id = ? AND user_id = ?",
+                (source_id, user_id),
+            ).fetchone()
         if not row:
             return None
         new_val = 0 if row["enabled"] else 1
@@ -410,13 +818,22 @@ def toggle_source(source_id: int) -> dict[str, Any] | None:
     return dict(updated) if updated else None
 
 
-def delete_source(source_id: int) -> bool:
+def delete_source(source_id: int, user_id: int, is_admin: bool = False) -> bool:
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+        if is_admin:
+            cur = conn.execute(
+                "DELETE FROM sources WHERE id = ? AND (user_id IS NULL OR user_id = ?)",
+                (source_id, user_id),
+            )
+        else:
+            cur = conn.execute(
+                "DELETE FROM sources WHERE id = ? AND user_id = ?",
+                (source_id, user_id),
+            )
     return cur.rowcount > 0
 
 
-# --- Persistent Conversations & Messages ---
+# --- Persistent Conversations & Messages (Strictly User-Scoped) ---
 
 
 def _make_title(text: str, max_len: int = 56) -> str:
@@ -427,6 +844,7 @@ def _make_title(text: str, max_len: int = 56) -> str:
 
 
 def create_conversation(
+    user_id: int,
     first_query: str,
     domain_focus: str = "all",
     model: str | None = None,
@@ -435,10 +853,10 @@ def create_conversation(
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO conversations (title, domain_focus, model)
-            VALUES (?, ?, ?)
+            INSERT INTO conversations (user_id, title, domain_focus, model)
+            VALUES (?, ?, ?, ?)
             """,
-            (title, domain_focus, model),
+            (user_id, title, domain_focus, model),
         )
         row = conn.execute(
             "SELECT * FROM conversations WHERE id = ?", (cur.lastrowid,)
@@ -448,6 +866,7 @@ def create_conversation(
 
 def update_conversation(
     conv_id: int,
+    user_id: int,
     title: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any] | None:
@@ -460,24 +879,25 @@ def update_conversation(
         fields.append("model = ?")
         params.append(model.strip() or None)
     if not fields:
-        return get_conversation_with_messages(conv_id)
+        return get_conversation_with_messages(conv_id, user_id)
 
     fields.append("updated_at = datetime('now')")
-    params.append(conv_id)
+    params.extend([conv_id, user_id])
     with get_conn() as conn:
         cur = conn.execute(
-            f"UPDATE conversations SET {', '.join(fields)} WHERE id = ?",
+            f"UPDATE conversations SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
             params,
         )
         if cur.rowcount == 0:
             return None
         row = conn.execute(
-            "SELECT * FROM conversations WHERE id = ?", (conv_id,)
+            "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
         ).fetchone()
     return dict(row) if row else None
 
 
-def list_conversations(limit: int = 40) -> list[dict[str, Any]]:
+def list_conversations(user_id: int, limit: int = 40) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             """
@@ -485,19 +905,21 @@ def list_conversations(limit: int = 40) -> list[dict[str, Any]]:
                    COUNT(m.id) AS message_count
             FROM conversations c
             LEFT JOIN messages m ON m.conversation_id = c.id
+            WHERE c.user_id = ?
             GROUP BY c.id
             ORDER BY c.updated_at DESC, c.id DESC
             LIMIT ?
             """,
-            (limit,),
+            (user_id, limit),
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_conversation_with_messages(conv_id: int) -> dict[str, Any] | None:
+def get_conversation_with_messages(conv_id: int, user_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
         conv = conn.execute(
-            "SELECT * FROM conversations WHERE id = ?", (conv_id,)
+            "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
         ).fetchone()
         if not conv:
             return None
@@ -560,24 +982,28 @@ def add_message(
     return item
 
 
-def get_recent_messages(conv_id: int, limit: int = 6) -> list[dict[str, str]]:
+def get_recent_messages(conv_id: int, user_id: int, limit: int = 6) -> list[dict[str, str]]:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT role, content
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY id DESC
+            SELECT m.role, m.content
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            WHERE m.conversation_id = ? AND c.user_id = ?
+            ORDER BY m.id DESC
             LIMIT ?
             """,
-            (conv_id, limit),
+            (conv_id, user_id, limit),
         ).fetchall()
     return [{"role": r["role"], "content": r["content"][:800]} for r in reversed(rows)]
 
 
-def delete_conversation(conv_id: int) -> bool:
+def delete_conversation(conv_id: int, user_id: int) -> bool:
     with get_conn() as conn:
-        cur = conn.execute("DELETE FROM conversations WHERE id = ?", (conv_id,))
+        cur = conn.execute(
+            "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+            (conv_id, user_id),
+        )
     return cur.rowcount > 0
 
 
@@ -589,6 +1015,7 @@ def record_audit_log(
     event_type: str,
     summary: str,
     severity: str = "info",
+    user_id: int | None = None,
     request_id: str | None = None,
     method: str | None = None,
     path: str | None = None,
@@ -604,11 +1031,12 @@ def record_audit_log(
             conn.execute(
                 """
                 INSERT INTO audit_logs (
-                    request_id, event_type, severity, method, path,
+                    user_id, request_id, event_type, severity, method, path,
                     status_code, client_ip, model, summary, duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    user_id,
                     request_id,
                     event_type,
                     safe_severity,
@@ -626,6 +1054,9 @@ def record_audit_log(
 
 
 def list_audit_logs(
+    *,
+    user_id: int | None = None,
+    is_admin: bool = False,
     event_type: str | None = None,
     severity: str | None = None,
     query: str | None = None,
@@ -633,6 +1064,9 @@ def list_audit_logs(
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
+    if not is_admin:
+        clauses.append("user_id = ?")
+        params.append(user_id)
     if event_type and event_type != "all":
         clauses.append("event_type = ?")
         params.append(event_type)
@@ -646,10 +1080,12 @@ def list_audit_logs(
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(limit)
+    count_where = "" if is_admin else "WHERE user_id = ?"
+    count_params = () if is_admin else (user_id,)
     with get_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, request_id, event_type, severity, method, path,
+            SELECT id, user_id, request_id, event_type, severity, method, path,
                    status_code, client_ip, model, summary, duration_ms, created_at
             FROM audit_logs
             {where}
@@ -659,10 +1095,12 @@ def list_audit_logs(
             params,
         ).fetchall()
         counts_rows = conn.execute(
-            "SELECT severity, COUNT(*) AS cnt FROM audit_logs GROUP BY severity"
+            f"SELECT severity, COUNT(*) AS cnt FROM audit_logs {count_where} GROUP BY severity",
+            count_params,
         ).fetchall()
         events_rows = conn.execute(
-            "SELECT DISTINCT event_type FROM audit_logs ORDER BY event_type ASC"
+            f"SELECT DISTINCT event_type FROM audit_logs {count_where} ORDER BY event_type ASC",
+            count_params,
         ).fetchall()
 
     counts = {"info": 0, "warning": 0, "error": 0}

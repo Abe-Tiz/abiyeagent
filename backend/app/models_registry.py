@@ -128,10 +128,14 @@ MODEL_CATALOG: tuple[ModelSpec, ...] = (
 _MODEL_MAP: dict[str, ModelSpec] = {m.id: m for m in MODEL_CATALOG}
 
 
-def list_models() -> dict[str, Any]:
+def list_models(user_byok_providers: set[str] | None = None) -> dict[str, Any]:
     default_id = get_default_model()
+    byok = user_byok_providers or set()
     items: list[dict[str, Any]] = []
     for spec in MODEL_CATALOG:
+        has_byok = spec.provider in byok
+        has_server = bool(get_provider_key(spec.provider))
+        key_source = "byok" if has_byok else ("server" if has_server else "none")
         items.append(
             {
                 "id": spec.id,
@@ -140,7 +144,8 @@ def list_models() -> dict[str, Any]:
                 "provider": spec.provider,
                 "tier": spec.tier,
                 "description": spec.description,
-                "configured": bool(get_provider_key(spec.provider)),
+                "configured": has_byok or has_server,
+                "key_source": key_source,
                 "env_var": get_provider_env_name(spec.provider),
                 "is_default": spec.id == default_id,
             }
@@ -148,6 +153,9 @@ def list_models() -> dict[str, Any]:
 
     # Include custom GEMINI_MODEL env override if it isn't already in catalog
     if default_id not in _MODEL_MAP:
+        has_byok = "gemini" in byok
+        has_server = bool(get_provider_key("gemini"))
+        key_source = "byok" if has_byok else ("server" if has_server else "none")
         items.insert(
             0,
             {
@@ -157,7 +165,8 @@ def list_models() -> dict[str, Any]:
                 "provider": "gemini",
                 "tier": "Custom",
                 "description": "Custom default model configured via GEMINI_MODEL.",
-                "configured": bool(get_provider_key("gemini")),
+                "configured": has_byok or has_server,
+                "key_source": key_source,
                 "env_var": "GEMINI_API_KEY",
                 "is_default": True,
             },

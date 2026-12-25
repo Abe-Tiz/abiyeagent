@@ -7,6 +7,35 @@ export type DomainKey =
 
 export type ViewMode = "chat" | "feed" | "saved" | "audit";
 
+export type UserProfile = {
+  id: number;
+  email: string;
+  display_name: string;
+  role: "user" | "admin";
+  created_at: string;
+  last_login_at?: string | null;
+};
+
+export type QuotaItem = {
+  used: number;
+  limit: number; // 0 = unlimited
+  remaining: number | null;
+};
+
+export type UserQuotas = {
+  research: QuotaItem;
+  sync: QuotaItem;
+  deep_dive: QuotaItem;
+};
+
+export type ApiKeyStatus = {
+  provider: "gemini" | "openai" | "deepseek" | "anthropic" | string;
+  configured: boolean;
+  key_hint: string | null;
+  updated_at: string | null;
+  server_configured: boolean;
+};
+
 export type ModelInfo = {
   id: string;
   name: string;
@@ -15,12 +44,14 @@ export type ModelInfo = {
   tier: string;
   description: string;
   configured: boolean;
+  key_source?: "byok" | "server" | "none";
   env_var: string;
   is_default: boolean;
 };
 
 export type Brief = {
   id: number;
+  user_id?: number | null;
   title: string;
   url: string;
   source: string;
@@ -39,6 +70,7 @@ export type Stats = {
   high_priority: number;
   sources_enabled?: number;
   by_domain: Record<string, number>;
+  quotas?: UserQuotas;
 };
 
 export type ResearchSource = {
@@ -53,6 +85,7 @@ export type ResearchResult = {
   conversation_title: string;
   query: string;
   saved_briefs: number;
+  used_byok?: boolean;
   model_used?: string;
   model_label?: string;
   answer: string;
@@ -83,6 +116,7 @@ export type ChatMessage = {
 
 export type DeepDiveResult = {
   brief_id: number;
+  used_byok?: boolean;
   model_used?: string;
   model_label?: string;
   technical_breakdown: string;
@@ -93,6 +127,7 @@ export type DeepDiveResult = {
 
 export type SourceItem = {
   id: number;
+  user_id?: number | null;
   name: string;
   source_type: "rss" | "search_query";
   value: string;
@@ -102,6 +137,7 @@ export type SourceItem = {
 
 export type AuditLogEntry = {
   id: number;
+  user_id?: number | null;
   request_id: string | null;
   event_type: string;
   severity: "info" | "warning" | "error";

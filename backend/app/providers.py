@@ -18,12 +18,12 @@ T = TypeVar("T", bound=BaseModel)
 PROVIDER_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
-def _require_key(provider: str) -> str:
-    key = get_provider_key(provider)
+def _require_key(provider: str, api_key_override: str | None = None) -> str:
+    key = (api_key_override or "").strip() or get_provider_key(provider)
     if not key:
         env_name = get_provider_env_name(provider)
         raise RuntimeError(
-            f"{env_name} is not set. Add it to your environment or backend/.env to use {provider} models."
+            f"{env_name} is not set. Add it in Settings (BYOK) or backend/.env to use {provider} models."
         )
     return key
 
@@ -47,8 +47,9 @@ def _call_gemini(
     user_prompt: str,
     schema: type[T],
     temperature: float,
+    api_key_override: str | None = None,
 ) -> T:
-    api_key = _require_key("gemini")
+    api_key = _require_key("gemini", api_key_override)
     client = genai.Client(api_key=api_key)
     response = client.models.generate_content(
         model=spec.id,
@@ -69,8 +70,9 @@ def _call_anthropic(
     user_prompt: str,
     schema: type[T],
     temperature: float,
+    api_key_override: str | None = None,
 ) -> T:
-    api_key = _require_key("anthropic")
+    api_key = _require_key("anthropic", api_key_override)
     json_schema = schema.model_json_schema()
     headers = {
         "x-api-key": api_key,
@@ -109,8 +111,9 @@ def _call_openai_compatible(
     schema: type[T],
     temperature: float,
     is_reasoning_model: bool = False,
+    api_key_override: str | None = None,
 ) -> T:
-    api_key = _require_key(provider)
+    api_key = _require_key(provider, api_key_override)
     json_schema = schema.model_json_schema()
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -150,19 +153,25 @@ def generate_structured_json(
     user_prompt: str,
     schema: type[T],
     temperature: float = 0.2,
+    api_key_override: str | None = None,
 ) -> T:
     start = time.perf_counter()
     logger.info(
-        "LLM request started | provider=%s | model=%s | schema=%s | prompt_chars=%d",
+        "LLM request started | provider=%s | model=%s | schema=%s | prompt_chars=%d | byok=%s",
         spec.provider,
         spec.id,
         schema.__name__,
         len(user_prompt),
+        bool(api_key_override),
     )
     if spec.provider == "gemini":
-        result = _call_gemini(spec, system_instruction, user_prompt, schema, temperature)
+        result = _call_gemini(
+            spec, system_instruction, user_prompt, schema, temperature, api_key_override
+        )
     elif spec.provider == "anthropic":
-        result = _call_anthropic(spec, system_instruction, user_prompt, schema, temperature)
+        result = _call_anthropic(
+            spec, system_instruction, user_prompt, schema, temperature, api_key_override
+        )
     elif spec.provider == "openai":
         result = _call_openai_compatible(
             provider="openai",
@@ -173,6 +182,7 @@ def generate_structured_json(
             schema=schema,
             temperature=temperature,
             is_reasoning_model=spec.id.startswith("o3"),
+            api_key_override=api_key_override,
         )
     elif spec.provider == "deepseek":
         result = _call_openai_compatible(
@@ -184,6 +194,7 @@ def generate_structured_json(
             schema=schema,
             temperature=temperature,
             is_reasoning_model=spec.id == "deepseek-reasoner",
+            api_key_override=api_key_override,
         )
     else:
         raise RuntimeError(f"Unsupported provider: {spec.provider}")

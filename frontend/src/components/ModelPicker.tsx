@@ -166,6 +166,17 @@ export default function ModelPicker({
                             >
                               {m.tier}
                             </span>
+                            {m.key_source === "byok" && (
+                              <span
+                                className="rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0"
+                                style={{
+                                  backgroundColor: "var(--accent-soft)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                BYOK
+                              </span>
+                            )}
                           </div>
                           {isSelected && (
                             <span
@@ -182,7 +193,7 @@ export default function ModelPicker({
                         >
                           {m.configured
                             ? m.description
-                            : `Add ${m.env_var} in backend/.env`}
+                            : `Add your key in Settings or set ${m.env_var}`}
                         </p>
                       </button>
                     );

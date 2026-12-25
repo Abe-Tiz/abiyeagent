@@ -84,6 +84,8 @@ abiye-agent/
 │           ├── BrandMark.tsx      # Terracotta starburst SVG emblem
 │           ├── ModelPicker.tsx    # Claude-style floating model selector popover
 │           ├── AgentChatView.tsx  # Centered greeting home & reading-width multi-turn chat
+│           ├── AuthScreen.tsx     # Claude-style Sign In & Create Account screen
+│           ├── SettingsModal.tsx  # Account info, daily quota meters & encrypted BYOK API keys
 │           ├── AuditLogsView.tsx  # Read-only Security & Activity audit log viewer
 │           ├── BriefCard.tsx      # Editorial brief card with Ask in chat & Deep dive
 │           └── SourcesModal.tsx   # Add, pause/resume, and remove RSS/search sources
@@ -180,7 +182,7 @@ File location: `DB_PATH` env var (defaults to `backend/abiye_agent.db`; `/data/a
 
 ## 7. REST API Reference
 
-When `APP_ACCESS_KEY` is set, every endpoint except `GET /api/health` requires `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+Every endpoint except `GET /api/health`, `POST /api/auth/register`, `POST /api/auth/login`, and `POST /api/auth/logout` requires a valid `abiye_session` `HttpOnly` cookie (or `Authorization: Bearer <session_token>`). Multi-user endpoints added in v1.0: `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/settings/api-keys`, `PUT /api/settings/api-keys`, and `DELETE /api/settings/api-keys/{provider}`.
 
 | Method & Path | Description |
 | --- | --- |
@@ -237,6 +239,7 @@ When `APP_ACCESS_KEY` is set, every endpoint except `GET /api/health` requires `
 
 ## 10. Changelog
 
+- **v1.0 — Public Multi-User Accounts, Shared Feed, Quotas & BYOK (2026-12-25):** Upgraded Abiye Agent from single-user (`APP_ACCESS_KEY`) to full public multi-user accounts. Added `backend/app/auth.py` with stdlib memory-hard `scrypt` password hashing, server-side SQLite `sessions` with `HttpOnly`, `SameSite=Lax` cookies (Bearer header also accepted), and Fernet encryption (`ENCRYPTION_KEY`) for per-user BYOK API keys. Added `users`, `sessions`, `user_api_keys`, `user_briefs`, and `usage_logs` tables plus idempotent `user_id` migrations on `briefs`, `sources`, `conversations`, and `audit_logs` in `backend/app/db.py`. Implemented shared global feed (`briefs.user_id IS NULL`, populated by admin sync) with isolated per-user bookmarks (`user_briefs`), private research briefs (`briefs.user_id = user.id`), private custom sources, strictly scoped conversations/messages, and role-scoped audit logs (users see own; admins see all). Added daily free-tier server quotas (`DAILY_RESEARCH_QUOTA`, `DAILY_SYNC_QUOTA`, `DAILY_DEEP_DIVE_QUOTA`) bypassed automatically when using a personal BYOK key. Added `/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/settings/api-keys`, and updated frontend with `AuthScreen.tsx`, `SettingsModal.tsx`, `BYOK` badge in `ModelPicker.tsx`, cookie-based `apiFetch`, and sidebar account/sign-out footer. First registered user becomes `admin` and adopts any pre-existing legacy conversations and bookmarks. Updated `backend/tests/test_api.py`, `backend/requirements.txt` (`cryptography>=42.0`), `backend/.env.example`, `render.yaml`, `README.md`, and `AGENT_DOCUMENTATION.md`.
 ### v0.10 — Netlify Frontend Deployment Config (2026-12-25)
 - Added `netlify.toml` at repo root to build and publish `frontend/dist` on Netlify with Node 22, security headers, SPA fallback, and `/api/*` proxy redirect to your deployed FastAPI backend.
 - Added optional `VITE_API_BASE_URL` / `apiUrl()` helper in `frontend/src/api.ts` (defaults to same-origin `""`, so Docker, Vite dev proxy, and Netlify proxy all work with zero changes).

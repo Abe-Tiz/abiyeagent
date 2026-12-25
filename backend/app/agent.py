@@ -20,6 +20,7 @@ def analyze_articles(
     raw_items: list[dict[str, Any]],
     batch_size: int = 10,
     model: str | None = None,
+    api_key_override: str | None = None,
 ) -> list[dict[str, Any]]:
     if not raw_items:
         return []
@@ -37,6 +38,7 @@ def analyze_articles(
             user_prompt=prompt,
             schema=DigestBatch,
             temperature=0.2,
+            api_key_override=api_key_override,
         )
         results.extend(item.model_dump() for item in batch.items)
 
@@ -49,6 +51,7 @@ def run_research_agent(
     local_briefs: list[dict[str, Any]] | None = None,
     history: list[dict[str, str]] | None = None,
     model: str | None = None,
+    api_key_override: str | None = None,
 ) -> dict[str, Any]:
     spec = resolve_model(model)
     logger.info(
@@ -70,6 +73,7 @@ def run_research_agent(
         user_prompt=prompt,
         schema=ResearchSynthesis,
         temperature=0.25,
+        api_key_override=api_key_override,
     )
     return {"model_used": spec.id, "model_label": spec.short_label, **parsed.model_dump()}
 
@@ -77,6 +81,7 @@ def run_research_agent(
 def deep_dive_brief(
     brief: dict[str, Any],
     model: str | None = None,
+    api_key_override: str | None = None,
 ) -> dict[str, Any]:
     spec = resolve_model(model)
     prompt = build_deep_dive_prompt(brief)
@@ -86,5 +91,6 @@ def deep_dive_brief(
         user_prompt=prompt,
         schema=DeepDiveAnalysis,
         temperature=0.25,
+        api_key_override=api_key_override,
     )
     return {"model_used": spec.id, "model_label": spec.short_label, **parsed.model_dump()}

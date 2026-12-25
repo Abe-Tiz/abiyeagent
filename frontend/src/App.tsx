@@ -1,9 +1,11 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
-import { apiFetch, apiUrl, getAccessKey, setAccessKey, UnauthorizedError } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { apiFetch, apiUrl, UnauthorizedError } from "./api";
 import AgentChatView from "./components/AgentChatView";
 import AuditLogsView from "./components/AuditLogsView";
+import AuthScreen from "./components/AuthScreen";
 import BrandMark from "./components/BrandMark";
 import BriefCard from "./components/BriefCard";
+import SettingsModal from "./components/SettingsModal";
 import SourcesModal from "./components/SourcesModal";
 import {
   Brief,
@@ -12,6 +14,8 @@ import {
   DomainKey,
   ModelInfo,
   Stats,
+  UserProfile,
+  UserQuotas,
   ViewMode,
 } from "./types";
 
@@ -61,14 +65,16 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [toast, setToast] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [incomingPrompt, setIncomingPrompt] = useState<{
     query: string;
     domain: DomainKey;
   } | null>(null);
 
-  const [locked, setLocked] = useState(false);
-  const [passphraseInput, setPassphraseInput] = useState("");
-  const [unlockError, setUnlockError] = useState("");
+  const [authChecking, setAuthChecking] = useState(true);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [quotas, setQuotas] = useState<UserQuotas | null>(null);
+  const [registrationEnabled, setRegistrationEnabled] = useState(true);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -90,7 +96,11 @@ export default function App() {
   }, [toast]);
 
   const handleUnauthorized = useCallback(() => {
-    setLocked(true);
+    setCurrentUser(null);
+    setQuotas(null);
+    setConversations([]);
+    setMessages([]);
+    setActiveConvId(null);
   }, []);
 
   const loadModels = useCallback(async () => {
@@ -106,7 +116,7 @@ export default function App() {
         return data.default_model || list[0]?.id || "";
       });
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }, []);
 
@@ -117,7 +127,7 @@ export default function App() {
       const data = await res.json();
       setConversations(data.items ?? []);
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }, []);
 
@@ -138,8 +148,9 @@ export default function App() {
       const statsData = await statsRes.json();
       setItems(briefsData.items ?? []);
       setStats(statsData);
+      if (statsData.quotas) setQuotas(statsData.quotas);
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     } finally {
       setLoadingBriefs(false);
     }
@@ -148,19 +159,23 @@ export default function App() {
   useEffect(() => {
     async function bootstrap() {
       try {
-        const res = await fetch(apiUrl("/api/health"));
-        if (res.ok) {
-          const data = await res.json();
-          if (data.auth_required && !getAccessKey()) {
-            setLocked(true);
-            return;
-          }
+        const healthRes = await fetch(apiUrl("/api/health"));
+        if (healthRes.ok) {
+          const h = await healthRes.json();
+          setRegistrationEnabled(Boolean(h.registration_enabled ?? true));
+        }
+        const meRes = await apiFetch("/api/auth/me");
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          setCurrentUser(meData.user);
+          setQuotas(meData.quotas ?? null);
+          await Promise.all([loadBriefs(), loadConversations(), loadModels()]);
         }
       } catch {
-        // continue to API calls
+        setCurrentUser(null);
+      } finally {
+        setAuthChecking(false);
       }
-      setLocked(false);
-      await Promise.all([loadBriefs(), loadConversations(), loadModels()]);
     }
     bootstrap();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -183,23 +198,26 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!locked) loadBriefs();
-  }, [domain, view, searchQuery, minScore, locked, loadBriefs]);
+    if (currentUser) loadBriefs();
+  }, [domain, view, searchQuery, minScore, currentUser, loadBriefs]);
 
-  async function handleUnlock(e: FormEvent) {
-    e.preventDefault();
-    setUnlockError("");
-    setAccessKey(passphraseInput);
+  async function handleAuthenticated(user: UserProfile, userQuotas: UserQuotas) {
+    setCurrentUser(user);
+    setQuotas(userQuotas);
+    await Promise.all([loadBriefs(), loadConversations(), loadModels()]);
+  }
+
+  async function handleLogout() {
     try {
-      const res = await apiFetch("/api/stats");
-      if (!res.ok) throw new Error("Could not verify passphrase.");
-      setLocked(false);
-      setPassphraseInput("");
-      await Promise.all([loadBriefs(), loadConversations(), loadModels()]);
+      await fetch(apiUrl("/api/auth/logout"), {
+        method: "POST",
+        credentials: "include",
+      });
     } catch {
-      setAccessKey("");
-      setUnlockError("Incorrect passphrase. Please try again.");
+      // clear local state anyway
     }
+    handleUnauthorized();
+    setSettingsOpen(false);
   }
 
   function handleNewChat() {
@@ -222,7 +240,7 @@ export default function App() {
       setView("chat");
       if (window.innerWidth < 1024) setSidebarOpen(false);
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }
 
@@ -236,7 +254,7 @@ export default function App() {
         setMessages([]);
       }
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }
 
@@ -274,7 +292,7 @@ export default function App() {
       await loadBriefs();
     } catch (err) {
       if (err instanceof UnauthorizedError) {
-        setLocked(true);
+        handleUnauthorized();
         return;
       }
       showToast(
@@ -298,7 +316,7 @@ export default function App() {
       const statsRes = await apiFetch("/api/stats");
       if (statsRes.ok) setStats(await statsRes.json());
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }
 
@@ -310,7 +328,7 @@ export default function App() {
       const statsRes = await apiFetch("/api/stats");
       if (statsRes.ok) setStats(await statsRes.json());
     } catch (err) {
-      if (err instanceof UnauthorizedError) setLocked(true);
+      if (err instanceof UnauthorizedError) handleUnauthorized();
     }
   }
 
@@ -324,55 +342,26 @@ export default function App() {
     setView("chat");
   }
 
-  // Optional Passphrase Screen (only if APP_ACCESS_KEY is configured on server)
-  if (locked) {
+  if (authChecking) {
     return (
       <div
         className="min-h-screen flex items-center justify-center p-4"
-        style={{ backgroundColor: "var(--bg)", color: "var(--ink)" }}
+        style={{ backgroundColor: "var(--bg)", color: "var(--ink-muted)" }}
       >
-        <form
-          onSubmit={handleUnlock}
-          className="w-full max-w-sm rounded-3xl border p-7 shadow-sm space-y-5"
-          style={{
-            backgroundColor: "var(--bg-card)",
-            borderColor: "var(--border)",
-          }}
-        >
-          <div className="flex flex-col items-center text-center gap-2">
-            <BrandMark size={30} />
-            <h1 className="font-serif-display text-2xl font-medium">Unlock Abiye Agent</h1>
-            <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-              Enter your personal access passphrase to continue.
-            </p>
-          </div>
-          <input
-            type="password"
-            required
-            autoFocus
-            value={passphraseInput}
-            onChange={(e) => setPassphraseInput(e.target.value)}
-            placeholder="Passphrase"
-            className="w-full rounded-xl border px-3.5 py-2.5 text-sm focus:outline-none"
-            style={{
-              backgroundColor: "var(--bg)",
-              borderColor: "var(--border-strong)",
-              color: "var(--ink)",
-            }}
-          />
-          {unlockError && <p className="text-xs text-rose-600">{unlockError}</p>}
-          <button
-            type="submit"
-            className="w-full rounded-xl py-2.5 text-sm font-medium cursor-pointer transition"
-            style={{
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-ink)",
-            }}
-          >
-            Continue
-          </button>
-        </form>
+        <div className="flex items-center gap-2.5 text-sm">
+          <BrandMark size={22} />
+          <span>Loading Abiye Agent…</span>
+        </div>
       </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthScreen
+        registrationEnabled={registrationEnabled}
+        onAuthenticated={handleAuthenticated}
+      />
     );
   }
 
@@ -578,6 +567,15 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => setSettingsOpen(true)}
+            className="w-full flex items-center justify-between rounded-lg px-3 py-2 transition cursor-pointer hover:opacity-90"
+            style={{ color: "var(--ink-secondary)" }}
+          >
+            <span>Settings & API Keys</span>
+            <span style={{ color: "var(--ink-muted)" }}>BYOK</span>
+          </button>
+
+          <button
             onClick={() => setDark((d) => !d)}
             className="w-full flex items-center justify-between rounded-lg px-3 py-2 transition cursor-pointer hover:opacity-90"
             style={{ color: "var(--ink-secondary)" }}
@@ -585,6 +583,28 @@ export default function App() {
             <span>{dark ? "Light mode" : "Dark mode"}</span>
             <span>{dark ? "☀" : "☾"}</span>
           </button>
+
+          <div
+            className="mt-2 pt-2 border-t flex items-center justify-between gap-2 px-2"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <div className="min-w-0">
+              <p className="text-xs font-medium truncate" style={{ color: "var(--ink)" }}>
+                {currentUser.display_name}
+              </p>
+              <p className="text-[10px] truncate" style={{ color: "var(--ink-muted)" }}>
+                {currentUser.email}
+              </p>
+            </div>
+            <button
+              onClick={handleLogout}
+              className="shrink-0 rounded-lg border px-2 py-1 text-[10px] font-medium cursor-pointer hover:opacity-80"
+              style={{ borderColor: "var(--border-strong)", color: "var(--ink-secondary)" }}
+              title="Sign out"
+            >
+              Sign out
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -817,6 +837,18 @@ export default function App() {
         onClose={() => setSourcesOpen(false)}
         onUnauthorized={handleUnauthorized}
         onChanged={loadBriefs}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        user={currentUser}
+        quotas={quotas}
+        onClose={() => setSettingsOpen(false)}
+        onKeysChanged={() => {
+          loadModels();
+          loadBriefs();
+        }}
+        onUnauthorized={handleUnauthorized}
       />
     </div>
   );
