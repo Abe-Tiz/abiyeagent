@@ -10,7 +10,7 @@
 # IMPORTANT: Replace https://YOUR-BACKEND-URL with your live backend URL (no trailing slash).
 [[redirects]]
   from = "/api/*"
-  to = "https://YOUR-BACKEND-URL/api/:splat"
+  to = "https://abiye-agent.netlify.app/api/:splat"
   status = 200
   force = true
 
