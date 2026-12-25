@@ -1,0 +1,138 @@
+export type DomainKey =
+  | "all"
+  | "ai"
+  | "cybersecurity"
+  | "ethiopia_business"
+  | "general_tech";
+
+export type ViewMode = "chat" | "feed" | "saved" | "audit";
+
+export type ModelInfo = {
+  id: string;
+  name: string;
+  short_label: string;
+  provider: "gemini" | "anthropic" | "openai" | "deepseek" | string;
+  tier: string;
+  description: string;
+  configured: boolean;
+  env_var: string;
+  is_default: boolean;
+};
+
+export type Brief = {
+  id: number;
+  title: string;
+  url: string;
+  source: string;
+  domain: Exclude<DomainKey, "all">;
+  published_at: string | null;
+  summary: string;
+  career_takeaway: string;
+  relevance_score: number;
+  bookmarked: number;
+  created_at?: string;
+};
+
+export type Stats = {
+  total: number;
+  bookmarked: number;
+  high_priority: number;
+  sources_enabled?: number;
+  by_domain: Record<string, number>;
+};
+
+export type ResearchSource = {
+  title: string;
+  url: string;
+  source: string;
+  published_at: string | null;
+};
+
+export type ResearchResult = {
+  conversation_id: number;
+  conversation_title: string;
+  query: string;
+  saved_briefs: number;
+  model_used?: string;
+  model_label?: string;
+  answer: string;
+  key_takeaways: string[];
+  recommended_next_steps: string[];
+  follow_up_questions?: string[];
+  sources: ResearchSource[];
+};
+
+export type ConversationSummary = {
+  id: number;
+  title: string;
+  domain_focus: DomainKey;
+  model?: string | null;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+};
+
+export type ChatMessage = {
+  id: string | number;
+  role: "user" | "assistant";
+  content: string;
+  created_at?: string;
+  research?: ResearchResult | null;
+  error?: string;
+};
+
+export type DeepDiveResult = {
+  brief_id: number;
+  model_used?: string;
+  model_label?: string;
+  technical_breakdown: string;
+  security_or_ai_impact: string;
+  ethiopia_relevance: string;
+  hands_on_exercise: string;
+};
+
+export type SourceItem = {
+  id: number;
+  name: string;
+  source_type: "rss" | "search_query";
+  value: string;
+  domain: Exclude<DomainKey, "all">;
+  enabled: number;
+};
+
+export type AuditLogEntry = {
+  id: number;
+  request_id: string | null;
+  event_type: string;
+  severity: "info" | "warning" | "error";
+  method: string | null;
+  path: string | null;
+  status_code: number | null;
+  client_ip: string | null;
+  model: string | null;
+  summary: string;
+  duration_ms: number | null;
+  created_at: string;
+};
+
+export type AuditLogsResponse = {
+  items: AuditLogEntry[];
+  counts: { info: number; warning: number; error: number };
+  total: number;
+  event_types: string[];
+};
+
+export const DOMAIN_LABELS: Record<Exclude<DomainKey, "all">, string> = {
+  ai: "AI & Models",
+  cybersecurity: "Cybersecurity",
+  ethiopia_business: "Ethiopia Tech & Biz",
+  general_tech: "General Tech",
+};
+
+export const DOMAIN_SHORT: Record<DomainKey, string> = {
+  all: "All topics",
+  ai: "AI",
+  cybersecurity: "Cyber",
+  ethiopia_business: "Ethiopia",
+  general_tech: "Tech",
+};
