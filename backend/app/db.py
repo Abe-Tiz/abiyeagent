@@ -174,6 +174,12 @@ def init_db() -> None:
         brief_cols = _table_columns(conn, "briefs")
         if "user_id" not in brief_cols:
             conn.execute("ALTER TABLE briefs ADD COLUMN user_id INTEGER")
+        if "deep_dive_json" not in brief_cols:
+            conn.execute("ALTER TABLE briefs ADD COLUMN deep_dive_json TEXT")
+        if "deep_dive_model" not in brief_cols:
+            conn.execute("ALTER TABLE briefs ADD COLUMN deep_dive_model TEXT")
+        if "deep_dive_at" not in brief_cols:
+            conn.execute("ALTER TABLE briefs ADD COLUMN deep_dive_at TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_domain ON briefs(domain)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_score ON briefs(relevance_score DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_briefs_user ON briefs(user_id)")
@@ -627,6 +633,7 @@ def list_briefs(
             SELECT b.id, b.user_id, b.title, b.url, b.source, b.domain, b.published_at,
                    b.summary, b.career_takeaway, b.relevance_score,
                    COALESCE(ub.bookmarked, 0) AS bookmarked,
+                   CASE WHEN b.deep_dive_json IS NOT NULL THEN 1 ELSE 0 END AS has_deep_dive,
                    b.created_at
             FROM briefs b
             LEFT JOIN user_briefs ub ON ub.brief_id = b.id AND ub.user_id = ?
@@ -646,6 +653,8 @@ def get_brief(brief_id: int, user_id: int) -> dict[str, Any] | None:
             SELECT b.id, b.user_id, b.title, b.url, b.source, b.domain, b.published_at,
                    b.summary, b.career_takeaway, b.relevance_score,
                    COALESCE(ub.bookmarked, 0) AS bookmarked,
+                   b.deep_dive_json, b.deep_dive_model, b.deep_dive_at,
+                   CASE WHEN b.deep_dive_json IS NOT NULL THEN 1 ELSE 0 END AS has_deep_dive,
                    b.created_at
             FROM briefs b
             LEFT JOIN user_briefs ub ON ub.brief_id = b.id AND ub.user_id = ?
@@ -653,7 +662,33 @@ def get_brief(brief_id: int, user_id: int) -> dict[str, Any] | None:
             """,
             (user_id, brief_id, user_id),
         ).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    item = dict(row)
+    raw_dd = item.pop("deep_dive_json", None)
+    if raw_dd:
+        try:
+            item["deep_dive"] = json.loads(raw_dd)
+        except json.JSONDecodeError:
+            item["deep_dive"] = None
+    else:
+        item["deep_dive"] = None
+    return item
+
+
+def save_brief_deep_dive(brief_id: int, analysis: dict[str, Any], model_id: str | None = None) -> str:
+    now_str = _utc_now_str()
+    payload = json.dumps(analysis, ensure_ascii=False)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE briefs
+            SET deep_dive_json = ?, deep_dive_model = ?, deep_dive_at = ?
+            WHERE id = ?
+            """,
+            (payload, model_id, now_str, brief_id),
+        )
+    return now_str
 
 
 def delete_brief(brief_id: int, user_id: int, is_admin: bool = False) -> bool:

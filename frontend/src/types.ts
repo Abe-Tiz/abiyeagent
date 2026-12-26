@@ -61,6 +61,7 @@ export type Brief = {
   career_takeaway: string;
   relevance_score: number;
   bookmarked: number;
+  has_deep_dive?: number;
   created_at?: string;
 };
 
@@ -116,6 +117,8 @@ export type ChatMessage = {
 
 export type DeepDiveResult = {
   brief_id: number;
+  cached?: boolean;
+  cached_at?: string | null;
   used_byok?: boolean;
   model_used?: string;
   model_label?: string;

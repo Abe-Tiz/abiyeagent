@@ -20,12 +20,13 @@ export default function BriefCard({
   onUnauthorized,
 }: Props) {
   const [deepDive, setDeepDive] = useState<DeepDiveResult | null>(null);
+  const [hasCached, setHasCached] = useState<boolean>(Boolean(item.has_deep_dive));
   const [loadingDive, setLoadingDive] = useState(false);
   const [diveError, setDiveError] = useState("");
   const [expanded, setExpanded] = useState(false);
 
-  async function handleDeepDive() {
-    if (deepDive) {
+  async function handleDeepDive(forceRefresh = false) {
+    if (deepDive && !forceRefresh) {
       setExpanded((v) => !v);
       return;
     }
@@ -35,11 +36,15 @@ export default function BriefCard({
       const res = await apiFetch(`/api/briefs/${item.id}/deep-dive`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: selectedModel || undefined }),
+        body: JSON.stringify({
+          model: selectedModel || undefined,
+          refresh: forceRefresh,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       setDeepDive(data);
+      setHasCached(true);
       setExpanded(true);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -156,7 +161,7 @@ export default function BriefCard({
             Ask in chat
           </button>
           <button
-            onClick={handleDeepDive}
+            onClick={() => handleDeepDive(false)}
             disabled={loadingDive}
             className="font-medium transition hover:underline underline-offset-4 disabled:opacity-50 cursor-pointer"
             style={{ color: "var(--accent)" }}
@@ -165,6 +170,8 @@ export default function BriefCard({
               ? "Analyzing…"
               : deepDive && expanded
               ? "Hide deep dive"
+              : hasCached
+              ? "Deep dive (cached)"
               : "Deep dive"}
           </button>
         </div>
@@ -181,6 +188,29 @@ export default function BriefCard({
             color: "var(--ink-secondary)",
           }}
         >
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              {deepDive.cached && (
+                <span
+                  className="rounded-full px-2 py-0.5 font-medium"
+                  style={{ backgroundColor: "var(--bg-soft)", color: "var(--ink-secondary)" }}
+                >
+                  Cached
+                </span>
+              )}
+              {deepDive.model_label && <span>{deepDive.model_label}</span>}
+            </div>
+            <button
+              type="button"
+              onClick={() => handleDeepDive(true)}
+              disabled={loadingDive}
+              className="text-[11px] font-medium hover:underline cursor-pointer disabled:opacity-50"
+              style={{ color: "var(--accent)" }}
+              title="Regenerate deep dive using your current model"
+            >
+              {loadingDive ? "Refreshing…" : "Regenerate"}
+            </button>
+          </div>
           <div>
             <span className="font-semibold" style={{ color: "var(--ink)" }}>
               Technical breakdown:{" "}

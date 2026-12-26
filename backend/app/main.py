@@ -1,3 +1,5 @@
+import json
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -7,7 +9,7 @@ from urllib.parse import urlparse
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agent import analyze_articles, deep_dive_brief, run_research_agent
@@ -60,6 +62,7 @@ from app.db import (
     list_user_api_keys,
     record_audit_log,
     record_usage,
+    save_brief_deep_dive,
     save_briefs,
     toggle_bookmark,
     toggle_source,
@@ -764,12 +767,33 @@ def remove_brief(brief_id: int, user: dict[str, Any] = Depends(get_current_user)
 def analyze_brief_deep_dive(
     brief_id: int,
     req: DeepDiveRequest | None = None,
+    refresh: bool = Query(default=False),
     user: dict[str, Any] = Depends(get_current_user),
 ):
     start = time.perf_counter()
     brief = get_brief(brief_id, user["id"])
     if not brief:
         raise HTTPException(status_code=404, detail="Brief not found")
+
+    force_refresh = refresh or bool(req and req.refresh)
+    if not force_refresh and brief.get("deep_dive"):
+        _audit(
+            "deep_dive_cache_hit",
+            f"Served cached deep dive for brief #{brief_id}",
+            user_id=user["id"],
+            method="POST",
+            path=f"/api/briefs/{brief_id}/deep-dive",
+            status_code=200,
+            model=brief.get("deep_dive_model"),
+            duration_ms=(time.perf_counter() - start) * 1000,
+        )
+        return {
+            "brief_id": brief_id,
+            "cached": True,
+            "cached_at": brief.get("deep_dive_at"),
+            "used_byok": False,
+            **brief["deep_dive"],
+        }
 
     requested_model = req.model if req else None
     try:
@@ -828,10 +852,11 @@ def analyze_brief_deep_dive(
         )
         raise HTTPException(status_code=code, detail=message) from exc
 
+    cached_at = save_brief_deep_dive(brief_id, analysis, model_id=spec.id)
     record_usage(user["id"], "deep_dive", model=spec.id, used_byok=used_byok)
     _audit(
         "deep_dive",
-        f"Generated deep dive for brief #{brief_id}",
+        f"Generated{' & refreshed' if force_refresh else ''} deep dive for brief #{brief_id}",
         user_id=user["id"],
         method="POST",
         path=f"/api/briefs/{brief_id}/deep-dive",
@@ -839,7 +864,13 @@ def analyze_brief_deep_dive(
         model=spec.id,
         duration_ms=(time.perf_counter() - start) * 1000,
     )
-    return {"brief_id": brief_id, "used_byok": used_byok, **analysis}
+    return {
+        "brief_id": brief_id,
+        "cached": False,
+        "cached_at": cached_at,
+        "used_byok": used_byok,
+        **analysis,
+    }
 
 
 # --- Conversations (Strictly Per-User) ---
@@ -1056,6 +1087,209 @@ def research_topic(req: ResearchRequest, user: dict[str, Any] = Depends(get_curr
     )
 
     return response_payload
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _chunk_text_for_stream(text: str, words_per_chunk: int = 3) -> list[str]:
+    if not text:
+        return []
+    parts = re.findall(r"\S+\s*|\s+", text)
+    chunks: list[str] = []
+    for i in range(0, len(parts), words_per_chunk):
+        chunks.append("".join(parts[i : i + words_per_chunk]))
+    return chunks
+
+
+@app.post("/api/agent/research/stream")
+def research_topic_stream(req: ResearchRequest, user: dict[str, Any] = Depends(get_current_user)):
+    start = time.perf_counter()
+    try:
+        chosen_spec = resolve_model(req.model)
+    except ValueError:
+        _audit(
+            "model_rejected",
+            "Rejected unsupported model for streaming research query",
+            user_id=user["id"],
+            severity="warning",
+            method="POST",
+            path="/api/agent/research/stream",
+            status_code=400,
+        )
+        raise HTTPException(status_code=400, detail="Unsupported model selected.")
+
+    api_key_override, used_byok = _resolve_key_and_check_quota(
+        user,
+        provider=chosen_spec.provider,
+        action="research",
+        model_id=chosen_spec.id,
+        path="/api/agent/research/stream",
+    )
+
+    conv_id = req.conversation_id
+    conv_title = ""
+    history: list[dict[str, str]] = []
+
+    if conv_id is not None:
+        existing = get_conversation_with_messages(conv_id, user["id"])
+        if not existing:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        conv_title = existing["title"]
+        history = get_recent_messages(conv_id, user["id"], limit=6)
+        update_conversation(conv_id, user["id"], model=chosen_spec.id)
+    else:
+        created = create_conversation(
+            user["id"], req.query, req.domain_focus, model=chosen_spec.id
+        )
+        conv_id = created["id"]
+        conv_title = created["title"]
+
+    def event_stream():
+        try:
+            yield _sse_event(
+                "status",
+                {"stage": "searching", "message": "Searching live web and your briefs…"},
+            )
+            domain_hint = "general_tech" if req.domain_focus == "all" else req.domain_focus
+            web_results = search_internet(req.query, domain_hint=domain_hint, max_results=10)
+            local_matches = list_briefs(
+                user_id=user["id"],
+                domain=None if req.domain_focus == "all" else req.domain_focus,
+                query=req.query,
+                limit=5,
+            )
+            formatted_sources = [
+                {
+                    "title": item["title"],
+                    "url": item["url"],
+                    "source": item["source"],
+                    "published_at": item.get("published_at"),
+                }
+                for item in web_results
+            ]
+            yield _sse_event(
+                "sources",
+                {
+                    "conversation_id": conv_id,
+                    "conversation_title": conv_title,
+                    "model_used": chosen_spec.id,
+                    "sources": formatted_sources,
+                },
+            )
+
+            yield _sse_event(
+                "status",
+                {
+                    "stage": "synthesizing",
+                    "message": f"Synthesizing briefing with {chosen_spec.short_label}…",
+                },
+            )
+            query_preview = " ".join(req.query.split())[:120]
+            try:
+                synthesis = run_research_agent(
+                    query=req.query,
+                    search_results=web_results,
+                    local_briefs=local_matches,
+                    history=history,
+                    model=chosen_spec.id,
+                    api_key_override=api_key_override,
+                )
+            except RuntimeError as exc:
+                logger.warning("Stream research config error | model=%s | error=%s", chosen_spec.id, exc)
+                _audit(
+                    "ai_error",
+                    f"Stream research blocked: provider {chosen_spec.provider} not configured (conv #{conv_id})",
+                    user_id=user["id"],
+                    severity="warning",
+                    method="POST",
+                    path="/api/agent/research/stream",
+                    status_code=503,
+                    model=chosen_spec.id,
+                )
+                yield _sse_event(
+                    "error",
+                    {"detail": f"The selected provider ({chosen_spec.provider}) is not configured."},
+                )
+                return
+            except Exception as exc:
+                code, message = classify_ai_error(exc, action="research request", model=chosen_spec.id)
+                _audit(
+                    "ai_error",
+                    f"Stream research failed (HTTP {code}) for conv #{conv_id}: \"{query_preview}\"",
+                    user_id=user["id"],
+                    severity="error",
+                    method="POST",
+                    path="/api/agent/research/stream",
+                    status_code=code,
+                    model=chosen_spec.id,
+                    duration_ms=(time.perf_counter() - start) * 1000,
+                )
+                yield _sse_event("error", {"detail": message})
+                return
+
+            # Stream the synthesized answer smoothly in small word chunks
+            for chunk in _chunk_text_for_stream(synthesis.get("answer", ""), words_per_chunk=3):
+                yield _sse_event("token", {"text": chunk})
+
+            saved_count = 0
+            if req.save_briefs and web_results:
+                yield _sse_event(
+                    "status",
+                    {"stage": "saving", "message": "Saving new briefs to your feed…"},
+                )
+                unseen = filter_unseen(web_results[:5])
+                if unseen:
+                    try:
+                        analyzed = analyze_articles(
+                            unseen, model=chosen_spec.id, api_key_override=api_key_override
+                        )
+                        saved_count = save_briefs(analyzed, user_id=user["id"])
+                    except Exception:
+                        logger.exception("Auto-save briefs during stream failed | model=%s", chosen_spec.id)
+                        saved_count = 0
+
+            record_usage(user["id"], "research", model=chosen_spec.id, used_byok=used_byok)
+            response_payload = {
+                "conversation_id": conv_id,
+                "conversation_title": conv_title,
+                "query": req.query,
+                "saved_briefs": saved_count,
+                "used_byok": used_byok,
+                "sources": formatted_sources,
+                **synthesis,
+            }
+            add_message(conv_id, "user", req.query)
+            add_message(conv_id, "assistant", synthesis["answer"], metadata=response_payload)
+
+            _audit(
+                "research_query",
+                f"Conv #{conv_id} [{req.domain_focus}] (SSE): \"{query_preview}\" ({len(web_results)} web, {saved_count} saved)",
+                user_id=user["id"],
+                method="POST",
+                path="/api/agent/research/stream",
+                status_code=200,
+                model=chosen_spec.id,
+                duration_ms=(time.perf_counter() - start) * 1000,
+            )
+            yield _sse_event("done", response_payload)
+        except Exception:
+            logger.exception("Unhandled error inside SSE research stream")
+            yield _sse_event(
+                "error",
+                {"detail": "Stream interrupted unexpectedly. Please try again."},
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # --- Sources (Global Defaults + Per-User Custom Sources) ---

@@ -1,6 +1,6 @@
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { apiFetch, UnauthorizedError } from "../api";
-import { ChatMessage, DOMAIN_SHORT, DomainKey, ModelInfo } from "../types";
+import { ChatMessage, DOMAIN_SHORT, DomainKey, ModelInfo, ResearchSource } from "../types";
 import BrandMark from "./BrandMark";
 import ModelPicker from "./ModelPicker";
 
@@ -48,6 +48,22 @@ function getGreeting(): string {
   return "Good evening";
 }
 
+function parseSseBlock(block: string): { event: string; data: string } | null {
+  let event = "message";
+  const dataLines: string[] = [];
+  for (const rawLine of block.split("\n")) {
+    const line = rawLine.trimEnd();
+    if (!line || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      event = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(line.slice(5).trim());
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { event, data: dataLines.join("\n") };
+}
+
 export default function AgentChatView({
   conversationId,
   messages,
@@ -65,13 +81,14 @@ export default function AgentChatView({
   const [domainFocus, setDomainFocus] = useState<DomainKey>("all");
   const [saveBriefs, setSaveBriefs] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [statusText, setStatusText] = useState("");
   const [copiedId, setCopiedId] = useState<string | number | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, loading]);
+  }, [messages.length, loading, statusText]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -89,15 +106,34 @@ export default function AgentChatView({
       role: "user",
       content: trimmed,
     };
-    const nextMessages = [...messages, tempUser];
-    onMessagesChange(nextMessages);
+    const streamId = `a-${Date.now()}`;
+    const baseMessages = [...messages, tempUser];
+    let streamedContent = "";
+    let previewSources: ResearchSource[] = [];
+    let convNotified = false;
+
+    const updateAssistant = (patch: Partial<ChatMessage>) => {
+      const assistantMsg: ChatMessage = {
+        id: streamId,
+        role: "assistant",
+        content: streamedContent,
+        ...patch,
+      };
+      onMessagesChange([...baseMessages, assistantMsg]);
+    };
+
+    onMessagesChange(baseMessages);
     setQuery("");
     setLoading(true);
+    setStatusText("Searching live web and your briefs…");
 
     try {
-      const res = await apiFetch("/api/agent/research", {
+      const res = await apiFetch("/api/agent/research/stream", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        },
         body: JSON.stringify({
           query: trimmed,
           domain_focus: focus,
@@ -106,44 +142,106 @@ export default function AgentChatView({
           model: selectedModel || undefined,
         }),
       });
-      const data = await res.json();
+
       if (!res.ok) {
-        throw new Error(data.detail || `HTTP ${res.status}`);
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${res.status}`);
       }
 
-      if (conversationId === null && data.conversation_id) {
-        onConversationCreated(
-          data.conversation_id,
-          data.conversation_title || trimmed,
-          data.model_used || selectedModel
-        );
+      if (!res.body) {
+        throw new Error("Streaming is not supported in this browser.");
       }
 
-      const assistantMsg: ChatMessage = {
-        id: `a-${Date.now()}`,
-        role: "assistant",
-        content: data.answer,
-        research: data,
-      };
-      onMessagesChange([...nextMessages, assistantMsg]);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
 
-      if (data.saved_briefs > 0) {
-        onBriefsSaved();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sepIndex: number;
+        while ((sepIndex = buffer.indexOf("\n\n")) !== -1) {
+          const rawBlock = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+          const parsed = parseSseBlock(rawBlock);
+          if (!parsed) continue;
+
+          let payload: Record<string, any> = {};
+          try {
+            payload = JSON.parse(parsed.data);
+          } catch {
+            continue;
+          }
+
+          if (parsed.event === "status") {
+            setStatusText(payload.message || "Working…");
+          } else if (parsed.event === "sources") {
+            previewSources = payload.sources || [];
+            if (!convNotified && conversationId === null && payload.conversation_id) {
+              convNotified = true;
+              onConversationCreated(
+                payload.conversation_id,
+                payload.conversation_title || trimmed,
+                payload.model_used || selectedModel
+              );
+            }
+          } else if (parsed.event === "token") {
+            setStatusText("");
+            streamedContent += payload.text || "";
+            updateAssistant({
+              content: streamedContent,
+              research:
+                previewSources.length > 0
+                  ? {
+                      conversation_id: conversationId || 0,
+                      conversation_title: trimmed,
+                      query: trimmed,
+                      saved_briefs: 0,
+                      answer: streamedContent,
+                      key_takeaways: [],
+                      recommended_next_steps: [],
+                      sources: previewSources,
+                    }
+                  : null,
+            });
+          } else if (parsed.event === "done") {
+            setStatusText("");
+            if (!convNotified && conversationId === null && payload.conversation_id) {
+              convNotified = true;
+              onConversationCreated(
+                payload.conversation_id,
+                payload.conversation_title || trimmed,
+                payload.model_used || selectedModel
+              );
+            }
+            streamedContent = payload.answer || streamedContent;
+            updateAssistant({
+              content: streamedContent,
+              research: payload as any,
+            });
+            if (payload.saved_briefs > 0) {
+              onBriefsSaved();
+            }
+          } else if (parsed.event === "error") {
+            throw new Error(payload.detail || "Something went wrong while researching.");
+          }
+        }
       }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         onUnauthorized();
         return;
       }
-      const errMsg: ChatMessage = {
-        id: `e-${Date.now()}`,
-        role: "assistant",
+      updateAssistant({
         content: "",
+        research: null,
         error: err instanceof Error ? err.message : "Something went wrong while researching.",
-      };
-      onMessagesChange([...nextMessages, errMsg]);
+      });
     } finally {
       setLoading(false);
+      setStatusText("");
     }
   }
 
@@ -324,7 +422,7 @@ export default function AgentChatView({
     <div className="flex-1 flex flex-col min-h-0">
       <div className="flex-1 overflow-y-auto px-4 pt-6 pb-8">
         <div className="max-w-3xl mx-auto space-y-8">
-          {messages.map((msg) =>
+          {messages.map((msg, i) =>
             msg.role === "user" ? (
               <div key={msg.id} className="flex justify-end">
                 <div
@@ -355,6 +453,12 @@ export default function AgentChatView({
                         style={{ color: "var(--ink)" }}
                       >
                         {msg.content}
+                        {loading && i === messages.length - 1 && (
+                          <span
+                            className="inline-block w-1.5 h-4 ml-0.5 align-middle animate-pulse"
+                            style={{ backgroundColor: "var(--accent)" }}
+                          />
+                        )}
                       </div>
 
                       {msg.research && (
@@ -486,11 +590,11 @@ export default function AgentChatView({
             )
           )}
 
-          {loading && (
+          {loading && statusText && (
             <div className="flex gap-3.5 items-center">
               <BrandMark size={20} className="animate-pulse" />
               <span className="text-sm" style={{ color: "var(--ink-muted)" }}>
-                Searching the web and preparing your brief…
+                {statusText}
               </span>
             </div>
           )}

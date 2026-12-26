@@ -98,6 +98,7 @@ class SyncRequest(BaseModel):
 
 class DeepDiveRequest(BaseModel):
     model: str | None = None
+    refresh: bool = False
 
 
 class UpdateConversationRequest(BaseModel):

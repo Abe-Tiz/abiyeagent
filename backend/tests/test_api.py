@@ -311,5 +311,96 @@ class AbiyeAgentMultiUserApiTests(unittest.TestCase):
             self.assertNotIn("admin@abiye.test", str(alice_logs))
 
 
+    def test_deep_dive_sqlite_cache_and_refresh(self) -> None:
+        sample_brief = {
+            "title": "Critical CVE Advisory",
+            "url": "https://example.com/cve-test",
+            "source": "CISA KEV",
+            "domain": "cybersecurity",
+            "published_at": "2026-12-26",
+            "summary": "A critical vulnerability is actively exploited.",
+            "career_takeaway": "Patch immediately and review logs.",
+            "relevance_score": 5,
+        }
+        fake_dive = {
+            "model_used": "gemini-3.5-flash-lite",
+            "model_label": "Flash Lite",
+            "technical_breakdown": "Heap overflow in parser.",
+            "security_or_ai_impact": "Remote code execution.",
+            "ethiopia_relevance": "Check banking/telecom gateways.",
+            "hands_on_exercise": "Write a detection rule.",
+        }
+        db.save_briefs([sample_brief], user_id=None)
+
+        with (
+            patch("app.main.deep_dive_brief", return_value=fake_dive) as mock_dd,
+            TestClient(main.app) as admin_client,
+            TestClient(main.app) as user_client,
+        ):
+            self._register_user(admin_client, "admin@abiye.test", display_name="Admin")
+            self._register_user(user_client, "alice@abiye.test", display_name="Alice")
+            brief_id = user_client.get("/api/briefs").json()["items"][0]["id"]
+
+            # 1st call generates and caches (counts 1 against quota)
+            r1 = user_client.post(f"/api/briefs/{brief_id}/deep-dive", json={})
+            self.assertEqual(r1.status_code, 200)
+            self.assertFalse(r1.json()["cached"])
+            self.assertEqual(mock_dd.call_count, 1)
+
+            # 2nd call hits cache (zero LLM calls, zero quota increment)
+            r2 = user_client.post(f"/api/briefs/{brief_id}/deep-dive", json={})
+            self.assertEqual(r2.status_code, 200)
+            self.assertTrue(r2.json()["cached"])
+            self.assertEqual(mock_dd.call_count, 1)
+
+            # Feed list exposes has_deep_dive=1
+            listed = user_client.get("/api/briefs").json()["items"][0]
+            self.assertEqual(listed["has_deep_dive"], 1)
+
+            # Force refresh bypasses cache and regenerates
+            r3 = user_client.post(f"/api/briefs/{brief_id}/deep-dive", json={"refresh": True})
+            self.assertEqual(r3.status_code, 200)
+            self.assertFalse(r3.json()["cached"])
+            self.assertEqual(mock_dd.call_count, 2)
+
+    def test_research_stream_sse_events(self) -> None:
+        fake_web = [
+            {
+                "title": "SSE Streaming News",
+                "url": "https://example.com/sse",
+                "source": "Tech News",
+                "domain": "ai",
+                "published_at": "2026-12-26",
+                "raw_text": "Streaming improves UX.",
+            }
+        ]
+        fake_synthesis = {
+            "model_used": "gemini-3.5-flash-lite",
+            "model_label": "Flash Lite",
+            "answer": "Server-Sent Events stream responses smoothly to the browser.",
+            "key_takeaways": ["Use X-Accel-Buffering: no behind proxies."],
+            "recommended_next_steps": ["Test with curl -N."],
+            "follow_up_questions": ["How does SSE compare to WebSockets?"],
+        }
+        with (
+            patch("app.main.search_internet", return_value=fake_web),
+            patch("app.main.run_research_agent", return_value=fake_synthesis),
+            TestClient(main.app) as client,
+        ):
+            self._register_user(client, "admin@abiye.test", display_name="Admin")
+            res = client.post(
+                "/api/agent/research/stream",
+                json={"query": "how does SSE work", "domain_focus": "ai"},
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertIn("text/event-stream", res.headers.get("content-type", ""))
+            body = res.text
+            self.assertIn("event: status", body)
+            self.assertIn("event: sources", body)
+            self.assertIn("event: token", body)
+            self.assertIn("event: done", body)
+            self.assertIn("Server-Sent Events", body)
+
+
 if __name__ == "__main__":
     unittest.main()
