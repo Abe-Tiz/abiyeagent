@@ -1,12 +1,13 @@
 # Abiye Agent — Multi-User AI & Cyber Research Agent
 
-A calm, Claude-inspired **multi-user** intelligence and research agent built with **Python (FastAPI + SQLite + multi-provider LLMs)** and **React (Vite + TypeScript + Tailwind CSS)**. It searches the live web and curated feeds for **AI news & models**, **cybersecurity breaches & CVEs**, and **Ethiopia tech & business** news, with per-user accounts, isolated chat history, shared global feed + personal bookmarks, daily usage quotas, and encrypted Bring Your Own Key (BYOK) support.
+A calm, Claude-inspired **multi-user** intelligence and research agent built with **Python (FastAPI + SQLite + multi-provider LLMs)** and **React (Vite + TypeScript + Tailwind CSS)**. It searches the live web and curated feeds for **AI news & models**, **cybersecurity breaches & CVEs**, and **Ethiopia tech & business** news, with per-user accounts, isolated chat history, shared global feed + personal bookmarks, daily usage quotas, encrypted Bring Your Own Key (BYOK) support, SSE streaming, and an **admin-only User Management & Statistics Console**.
 
 For a full walkthrough of the architecture, database schema, API endpoints, security model, and changelog, read [AGENT_DOCUMENTATION.md](AGENT_DOCUMENTATION.md).
 
 ## Features
 
-- **Multi-user accounts & sessions (like Claude)**: Self-hosted email/password sign-up and sign-in with memory-hard `scrypt` password hashing and revocable `HttpOnly`, `SameSite=Lax` session cookies stored server-side in SQLite. The first registered account automatically becomes `admin` (and adopts any legacy single-user data).
+- **Multi-user accounts & sessions (like Claude)**: Self-hosted email/password sign-up and sign-in with memory-hard `scrypt` password hashing and revocable `HttpOnly`, `SameSite=Lax` session cookies stored server-side in SQLite. The first registered account automatically becomes `admin` (and adopts any legacy single-user data), or you can auto-seed a bootstrap admin with `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+- **Admin-only User Management & Statistics Console**: Admins see an **Admin Console** view in the sidebar with KPI overview cards, a 7-day request & signup activity chart, top-models breakdown, searchable/filterable user table (promote/demote role, suspend/reactivate with instant session revocation, force sign-out, delete), and live runtime **Controls** (toggle public registration and adjust daily quotas without redeploying).
 - **Shared global feed + per-user isolation**: All users browse the curated global news feed (`briefs.user_id IS NULL`) to avoid duplicate LLM sync costs, while **bookmarks (`user_briefs`)**, **conversations**, **messages**, **custom sources**, **private research briefs**, **BYOK keys**, and **audit logs** are strictly isolated per user.
 - **Daily quotas + encrypted BYOK**: Non-admin users get configurable daily limits (`DAILY_RESEARCH_QUOTA`, `DAILY_SYNC_QUOTA`, `DAILY_DEEP_DIVE_QUOTA`) when using shared server API keys. Users can add their own **Gemini**, **OpenAI**, **DeepSeek**, or **Anthropic** keys in **Settings & API Keys** (encrypted at rest with Fernet via `ENCRYPTION_KEY`) to unlock additional models and bypass server quotas.
 - **Multi-model selector**: Grouped picker supporting **Google Gemini** (`3.5 Flash-Lite`, `3.8 Flash`, `4 Helium`, `4 Hydrogen`, `4 Neon`, `4 Carbon`), **OpenAI ChatGPT** (`GPT-4o mini`, `GPT-4o`, `o3-mini`), **DeepSeek** (`V3`, `R1`), and **Anthropic Claude** (`Sonnet 4.5`, `Haiku 4.5`). Models using a personal key show a `BYOK` badge.
@@ -35,9 +36,9 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` and create your first account (automatically granted the `admin` role).
+Open `http://localhost:5173` and create your first account (automatically granted the `admin` role), or sign in with your configured `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
 
-## Production Deployment
+## Production Deployment & Persistence
 
 ### Option A: Docker Compose (Self-Hosted / VPS)
 Ensure `backend/.env` contains `GEMINI_API_KEY` and a generated `ENCRYPTION_KEY`:
@@ -45,13 +46,15 @@ Ensure `backend/.env` contains `GEMINI_API_KEY` and a generated `ENCRYPTION_KEY`
 python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 docker compose up --build -d
 ```
-Visit `http://localhost:8000`. All users, sessions, briefs, sources, encrypted keys, and chat history persist in the `abiye_data` Docker volume (`/data/abiye_agent.db`).
+Visit `http://localhost:8000`. All users, sessions, briefs, sources, encrypted keys, runtime settings, and chat history persist in the `abiye_data` Docker volume (`/data/abiye_agent.db`).
 
 ### Option B: Render (One-Click Blueprint)
 1. Push this repo to GitHub.
 2. In Render, choose **New → Blueprint** and select this repo (`render.yaml` is pre-configured).
 3. Enter your `GEMINI_API_KEY` when prompted. Render automatically generates `ENCRYPTION_KEY`.
-4. For persistent SQLite storage across redeploys, switch to a Starter plan and uncomment the `disk:` block in `render.yaml`.
+4. **User Persistence Across Deploys**: Render's **free tier** uses an ephemeral filesystem, so `/data/abiye_agent.db` resets on every redeploy or restart.
+   - **Quick workaround (stays free):** Set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, and `ADMIN_DISPLAY_NAME` in Render **Environment** so your admin account is automatically re-seeded on startup (other users/chats will still reset on redeploy).
+   - **Full persistence:** Upgrade to Render **Starter** and attach a persistent disk mounted at `/data` (uncomment the `disk:` block in `render.yaml`).
 
 ### Option C: Railway / Fly.io
 Deploy directly from the root `Dockerfile`. Set `GEMINI_API_KEY`, `ENCRYPTION_KEY`, and mount a persistent volume at `/data` with `DB_PATH=/data/abiye_agent.db`.
@@ -65,7 +68,10 @@ Deploy directly from the root `Dockerfile`. Set `GEMINI_API_KEY`, `ENCRYPTION_KE
 | `OPENAI_API_KEY` | No | — | Optional shared key: enables ChatGPT `GPT-4o mini`, `GPT-4o` & `o3-mini` |
 | `DEEPSEEK_API_KEY` | No | — | Optional shared key: enables DeepSeek V3 & R1 |
 | `ANTHROPIC_API_KEY` | No | — | Optional shared key: enables Claude Sonnet 4.5 & Haiku 4.5 |
-| `ALLOW_REGISTRATION` | No | `true` | Allow public self-registration (`false` for invite/admin-only) |
+| `ALLOW_REGISTRATION` | No | `true` | Allow public self-registration (overridable live in Admin Console) |
+| `ADMIN_EMAIL` | No | — | Optional bootstrap admin email auto-seeded on startup if missing |
+| `ADMIN_PASSWORD` | No | — | Optional bootstrap admin password (used with `ADMIN_EMAIL`) |
+| `ADMIN_DISPLAY_NAME` | No | `Admin` | Optional display name for the bootstrap admin account |
 | `SESSION_TTL_DAYS` | No | `14` | Session cookie lifetime in days (`1`–`90`) |
 | `ENCRYPTION_KEY` | Recommended | *(auto dev file)* | Fernet key (or passphrase) used to encrypt BYOK API keys at rest |
 | `DAILY_RESEARCH_QUOTA` | No | `20` | Daily free research queries per non-admin user (`0` = unlimited) |

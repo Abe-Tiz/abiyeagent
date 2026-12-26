@@ -26,6 +26,7 @@ from app.auth import (
     verify_password,
 )
 from app.config import (
+    get_admin_seed,
     get_allow_registration,
     get_allowed_origins,
     get_daily_quota,
@@ -36,6 +37,14 @@ from app.config import (
 )
 from app.db import (
     add_message,
+    admin_delete_user,
+    admin_get_overview,
+    admin_list_users,
+    admin_revoke_user_sessions,
+    admin_update_user,
+    ensure_admin_seed,
+    get_app_setting,
+    set_app_setting,
     add_source,
     count_daily_server_usage,
     create_conversation,
@@ -74,6 +83,8 @@ from app.errors import classify_ai_error, safe_db_error
 from app.logging_config import client_ip_var, get_logger, request_id_var, setup_logging
 from app.models_registry import list_models, resolve_model
 from app.schemas import (
+    AdminUpdateSettingsRequest,
+    AdminUpdateUserRequest,
     CreateSourceRequest,
     DeepDiveRequest,
     LoginRequest,
@@ -162,12 +173,40 @@ def _audit(
     )
 
 
+
+def _is_registration_enabled() -> bool:
+    override = get_app_setting("allow_registration")
+    if override is not None:
+        return override.strip().lower() in {"1", "true", "yes", "on"}
+    return get_allow_registration()
+
+
+def _get_effective_daily_quota(action: str) -> int:
+    key = f"daily_{action}_quota"
+    override = get_app_setting(key)
+    if override is not None:
+        try:
+            return max(0, int(override))
+        except ValueError:
+            pass
+    return get_daily_quota(action)
+
+
+def _get_effective_settings_payload() -> dict[str, Any]:
+    return {
+        "allow_registration": _is_registration_enabled(),
+        "daily_research_quota": _get_effective_daily_quota("research"),
+        "daily_sync_quota": _get_effective_daily_quota("sync"),
+        "daily_deep_dive_quota": _get_effective_daily_quota("deep_dive"),
+    }
+
+
 def _build_quotas_payload(user: dict[str, Any]) -> dict[str, Any]:
     is_admin = user["role"] == "admin"
     payload: dict[str, Any] = {}
     for action in ("research", "sync", "deep_dive"):
         used = count_daily_server_usage(user["id"], action)
-        limit = 0 if is_admin else get_daily_quota(action)
+        limit = 0 if is_admin else _get_effective_daily_quota(action)
         payload[action] = {
             "used": used,
             "limit": limit,  # 0 means unlimited
@@ -223,6 +262,19 @@ def get_current_user(
     return user
 
 
+def require_admin(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if user.get("role") != "admin":
+        _audit(
+            "admin_forbidden",
+            f"Non-admin user '{user.get('email')}' denied access to admin endpoint",
+            user_id=user.get("id"),
+            severity="warning",
+            status_code=403,
+        )
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    return user
+
+
 def _resolve_key_and_check_quota(
     user: dict[str, Any],
     *,
@@ -258,7 +310,7 @@ def _resolve_key_and_check_quota(
         )
 
     if user["role"] != "admin":
-        limit = get_daily_quota(action)
+        limit = _get_effective_daily_quota(action)
         if limit > 0:
             used = count_daily_server_usage(user["id"], action)
             if used >= limit:
@@ -286,10 +338,13 @@ def _resolve_key_and_check_quota(
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    admin_email, admin_password, admin_name = get_admin_seed()
+    if admin_email and admin_password:
+        ensure_admin_seed(admin_email, hash_password(admin_password), admin_name)
     logger.info(
         "Abiye Agent started | mode=multi_user | default_model=%s | registration=%s",
         get_default_model(),
-        get_allow_registration(),
+        _is_registration_enabled(),
     )
     yield
     logger.info("Abiye Agent shutting down")
@@ -381,7 +436,7 @@ def health():
         "deepseek_configured": bool(get_provider_key("deepseek")),
         "anthropic_configured": bool(get_provider_key("anthropic")),
         "auth_required": True,
-        "registration_enabled": get_allow_registration(),
+        "registration_enabled": _is_registration_enabled(),
     }
 
 
@@ -390,7 +445,7 @@ def health():
 
 @app.post("/api/auth/register", status_code=201)
 def register(req: RegisterRequest, request: Request, response: Response):
-    if not get_allow_registration():
+    if not _is_registration_enabled():
         raise HTTPException(
             status_code=403,
             detail="New account registration is currently disabled by the administrator.",
@@ -441,6 +496,17 @@ def login(req: LoginRequest, request: Request, response: Response):
             status_code=401,
         )
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if not user_row.get("is_active", 1):
+        _audit(
+            "auth_failed",
+            f"Blocked login for suspended account '{email}'",
+            user_id=user_row["id"],
+            severity="warning",
+            method="POST",
+            path="/api/auth/login",
+            status_code=403,
+        )
+        raise HTTPException(status_code=403, detail="This account has been suspended by an administrator.")
 
     touch_user_login(user_row["id"])
     raw_token, token_hash = generate_session_token()
@@ -1371,6 +1437,129 @@ def remove_source(source_id: int, user: dict[str, Any] = Depends(get_current_use
         status_code=200,
     )
     return {"deleted": True, "id": source_id}
+
+
+
+# --- Admin Console (Strictly Admin-Only) ---
+
+
+@app.get("/api/admin/overview")
+def get_admin_overview(_: dict[str, Any] = Depends(require_admin)):
+    return {
+        **admin_get_overview(),
+        "settings": _get_effective_settings_payload(),
+    }
+
+
+@app.get("/api/admin/users")
+def get_admin_users(
+    q: str | None = Query(default=None),
+    role: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    _: dict[str, Any] = Depends(require_admin),
+):
+    return {"items": admin_list_users(query=q, role=role, status=status, limit=limit)}
+
+
+@app.patch("/api/admin/users/{target_user_id}")
+def patch_admin_user(
+    target_user_id: int,
+    req: AdminUpdateUserRequest,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    if target_user_id == admin["id"]:
+        if req.is_active is False:
+            raise HTTPException(status_code=400, detail="You cannot suspend your own admin account.")
+        if req.role == "user":
+            raise HTTPException(status_code=400, detail="You cannot demote your own admin account.")
+    updated = admin_update_user(
+        target_user_id,
+        role=req.role,
+        is_active=req.is_active,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found.")
+    _audit(
+        "admin_user_updated",
+        f"Admin updated user #{target_user_id} (role={req.role}, is_active={req.is_active})",
+        user_id=admin["id"],
+        severity="warning" if req.is_active is False else "info",
+        method="PATCH",
+        path=f"/api/admin/users/{target_user_id}",
+        status_code=200,
+    )
+    return updated
+
+
+@app.post("/api/admin/users/{target_user_id}/revoke-sessions")
+def revoke_admin_user_sessions(
+    target_user_id: int,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    revoked = admin_revoke_user_sessions(target_user_id)
+    _audit(
+        "admin_sessions_revoked",
+        f"Admin revoked {revoked} session(s) for user #{target_user_id}",
+        user_id=admin["id"],
+        severity="warning",
+        method="POST",
+        path=f"/api/admin/users/{target_user_id}/revoke-sessions",
+        status_code=200,
+    )
+    return {"revoked": revoked, "user_id": target_user_id}
+
+
+@app.delete("/api/admin/users/{target_user_id}")
+def delete_admin_user(
+    target_user_id: int,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    if target_user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="You cannot delete your own admin account.")
+    deleted = admin_delete_user(target_user_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="User not found.")
+    _audit(
+        "admin_user_deleted",
+        f"Admin deleted user #{target_user_id}",
+        user_id=admin["id"],
+        severity="warning",
+        method="DELETE",
+        path=f"/api/admin/users/{target_user_id}",
+        status_code=200,
+    )
+    return {"deleted": True, "id": target_user_id}
+
+
+@app.get("/api/admin/settings")
+def get_admin_settings(_: dict[str, Any] = Depends(require_admin)):
+    return _get_effective_settings_payload()
+
+
+@app.patch("/api/admin/settings")
+def patch_admin_settings(
+    req: AdminUpdateSettingsRequest,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    if req.allow_registration is not None:
+        set_app_setting("allow_registration", "true" if req.allow_registration else "false")
+    if req.daily_research_quota is not None:
+        set_app_setting("daily_research_quota", str(req.daily_research_quota))
+    if req.daily_sync_quota is not None:
+        set_app_setting("daily_sync_quota", str(req.daily_sync_quota))
+    if req.daily_deep_dive_quota is not None:
+        set_app_setting("daily_deep_dive_quota", str(req.daily_deep_dive_quota))
+    updated = _get_effective_settings_payload()
+    _audit(
+        "admin_settings_updated",
+        f"Admin updated runtime settings: {updated}",
+        user_id=admin["id"],
+        method="PATCH",
+        path="/api/admin/settings",
+        status_code=200,
+    )
+    return updated
 
 
 # --- Production SPA Static Serving ---

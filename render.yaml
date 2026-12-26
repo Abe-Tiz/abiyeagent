@@ -29,6 +29,14 @@ services:
         value: "10"
       - key: DB_PATH
         value: /data/abiye_agent.db
+      # Optional: Auto-seed your admin account on every startup (recommended on free tier
+      # where the local filesystem resets on redeploy). Set values in Render Dashboard -> Environment.
+      # - key: ADMIN_EMAIL
+      #   sync: false
+      # - key: ADMIN_PASSWORD
+      #   sync: false
+      # - key: ADMIN_DISPLAY_NAME
+      #   value: Abiye Admin
       # Optional: Add any of these in Render Dashboard -> Environment
       # - key: OPENAI_API_KEY
       #   sync: false
@@ -37,9 +45,9 @@ services:
       # - key: ANTHROPIC_API_KEY
       #   sync: false
 
-      # Note: Render free tier resets local disk on redeploy/restart.
-      # For persistent SQLite users, briefs, chats & audit logs across deploys,
-      # change plan: starter above and uncomment the disk block below:
+      # Note: Render free tier uses an ephemeral disk that resets /data/abiye_agent.db on redeploy/restart.
+      # For true persistent SQLite users, briefs, chats, settings & audit logs across deploys,
+      # switch plan: starter above and uncomment the disk block below:
     # disk:
     #   name: abiye-data
     #   mountPath: /data

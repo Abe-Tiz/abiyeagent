@@ -111,3 +111,18 @@ class CreateSourceRequest(BaseModel):
     source_type: Literal["rss", "search_query"]
     value: str = Field(min_length=3, max_length=400)
     domain: Domain
+
+
+# --- Admin Console Schemas ---
+
+
+class AdminUpdateUserRequest(BaseModel):
+    role: Literal["user", "admin"] | None = None
+    is_active: bool | None = None
+
+
+class AdminUpdateSettingsRequest(BaseModel):
+    allow_registration: bool | None = None
+    daily_research_quota: int | None = Field(default=None, ge=0, le=10000)
+    daily_sync_quota: int | None = Field(default=None, ge=0, le=10000)
+    daily_deep_dive_quota: int | None = Field(default=None, ge=0, le=10000)

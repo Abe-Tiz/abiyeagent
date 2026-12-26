@@ -84,3 +84,11 @@ def resolve_static_dir() -> Path | None:
         if candidate and candidate.is_dir() and (candidate / "index.html").is_file():
             return candidate
     return None
+
+
+def get_admin_seed() -> tuple[str, str, str]:
+    """Optional bootstrap admin credentials for persistent auto-seed on empty DB."""
+    email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    password = os.getenv("ADMIN_PASSWORD", "").strip()
+    display_name = os.getenv("ADMIN_DISPLAY_NAME", "Admin").strip() or "Admin"
+    return email, password, display_name

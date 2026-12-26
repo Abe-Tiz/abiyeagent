@@ -5,7 +5,7 @@ export type DomainKey =
   | "ethiopia_business"
   | "general_tech";
 
-export type ViewMode = "chat" | "feed" | "saved" | "audit";
+export type ViewMode = "chat" | "feed" | "saved" | "audit" | "admin";
 
 export type UserProfile = {
   id: number;
@@ -174,4 +174,51 @@ export const DOMAIN_SHORT: Record<DomainKey, string> = {
   cybersecurity: "Cyber",
   ethiopia_business: "Ethiopia",
   general_tech: "Tech",
+};
+
+export type AdminSettings = {
+  allow_registration: boolean;
+  daily_research_quota: number;
+  daily_sync_quota: number;
+  daily_deep_dive_quota: number;
+};
+
+export type AdminOverview = {
+  users: {
+    total: number;
+    admins: number;
+    suspended: number;
+    active_today: number;
+    active_7d: number;
+  };
+  content: {
+    conversations: number;
+    messages: number;
+    briefs: number;
+    cached_deep_dives: number;
+  };
+  usage: {
+    today_total: number;
+    today_byok: number;
+    today_server: number;
+    byok_keys_stored: number;
+  };
+  top_models: { model: string; count: number }[];
+  daily_activity: { day: string; label: string; requests: number; signups: number }[];
+  settings: AdminSettings;
+};
+
+export type AdminUserRow = {
+  id: number;
+  email: string;
+  display_name: string;
+  role: "user" | "admin";
+  is_active: number;
+  created_at: string;
+  last_login_at: string | null;
+  conversation_count: number;
+  bookmark_count: number;
+  byok_count: number;
+  total_requests: number;
+  today_research_used: number;
 };

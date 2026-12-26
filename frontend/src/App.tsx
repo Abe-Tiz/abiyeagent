@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, apiUrl, UnauthorizedError } from "./api";
+import AdminDashboardView from "./components/AdminDashboardView";
 import AgentChatView from "./components/AgentChatView";
 import AuditLogsView from "./components/AuditLogsView";
 import AuthScreen from "./components/AuthScreen";
@@ -539,6 +540,24 @@ export default function App() {
             />
           </button>
 
+          {currentUser.role === "admin" && (
+            <button
+              onClick={() => {
+                setView("admin");
+                if (window.innerWidth < 1024) setSidebarOpen(false);
+              }}
+              className="w-full flex items-center justify-between rounded-lg px-3 py-2 transition cursor-pointer hover:opacity-90"
+              style={{
+                backgroundColor: view === "admin" ? "var(--bg-soft)" : "transparent",
+                color: view === "admin" ? "var(--ink)" : "var(--ink-secondary)",
+                fontWeight: view === "admin" ? 500 : 400,
+              }}
+            >
+              <span>Admin</span>
+              <span style={{ color: "var(--accent)" }}>Console</span>
+            </button>
+          )}
+
           <button
             onClick={() => {
               setView("audit");
@@ -675,6 +694,8 @@ export default function App() {
             incomingPrompt={incomingPrompt}
             onIncomingPromptHandled={() => setIncomingPrompt(null)}
           />
+        ) : view === "admin" && currentUser.role === "admin" ? (
+          <AdminDashboardView currentUser={currentUser} onUnauthorized={handleUnauthorized} />
         ) : view === "audit" ? (
           <AuditLogsView onUnauthorized={handleUnauthorized} />
         ) : (

@@ -96,8 +96,21 @@ def init_db() -> None:
                 password_hash TEXT NOT NULL,
                 display_name TEXT NOT NULL,
                 role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user', 'admin')),
+                is_active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 last_login_at TEXT
+            )
+            """
+        )
+        user_cols = _table_columns(conn, "users")
+        if "is_active" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )
             """
         )
@@ -389,7 +402,7 @@ def create_user(email: str, password_hash: str, display_name: str) -> dict[str, 
                     (user_id, row["id"]),
                 )
         row = conn.execute(
-            "SELECT id, email, display_name, role, created_at, last_login_at FROM users WHERE id = ?",
+            "SELECT id, email, display_name, role, is_active, created_at, last_login_at FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     return dict(row)
@@ -406,7 +419,7 @@ def get_user_by_email(email: str) -> dict[str, Any] | None:
 def get_user_by_id(user_id: int) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT id, email, display_name, role, created_at, last_login_at FROM users WHERE id = ?",
+            "SELECT id, email, display_name, role, is_active, created_at, last_login_at FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
     return dict(row) if row else None
@@ -438,10 +451,10 @@ def get_user_by_session_hash(token_hash: str) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT u.id, u.email, u.display_name, u.role, u.created_at, u.last_login_at
+            SELECT u.id, u.email, u.display_name, u.role, u.is_active, u.created_at, u.last_login_at
             FROM sessions s
             JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = ? AND s.expires_at > ?
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1
             """,
             (token_hash, now_str),
         ).fetchone()
@@ -1148,3 +1161,260 @@ def list_audit_logs(
         "total": sum(counts.values()),
         "event_types": [r["event_type"] for r in events_rows],
     }
+
+
+# --- Admin App Settings (Live Runtime Overrides) ---
+
+
+def get_app_setting(key: str) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_app_setting(key: str, value: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, datetime('now'))
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = datetime('now')
+            """,
+            (key, value),
+        )
+
+
+def get_all_app_settings() -> dict[str, str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    return {r["key"]: r["value"] for r in rows}
+
+
+def ensure_admin_seed(email: str, password_hash: str, display_name: str) -> dict[str, Any] | None:
+    """Idempotently create a bootstrap admin account if email does not yet exist."""
+    if not email or not password_hash:
+        return None
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id, role FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            return None
+        cur = conn.execute(
+            """
+            INSERT INTO users (email, password_hash, display_name, role, is_active)
+            VALUES (?, ?, ?, 'admin', 1)
+            """,
+            (email, password_hash, display_name.strip() or "Admin"),
+        )
+        user_id = cur.lastrowid
+        row = conn.execute(
+            "SELECT id, email, display_name, role, is_active, created_at, last_login_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    logger.info("Seeded bootstrap admin account | email=%s", email)
+    return dict(row) if row else None
+
+
+# --- Admin Statistics & User Management ---
+
+
+def admin_get_overview() -> dict[str, Any]:
+    from datetime import timedelta
+
+    now_utc = datetime.now(timezone.utc)
+    today_prefix = now_utc.strftime("%Y-%m-%d")
+    seven_days_ago = (now_utc - timedelta(days=6)).strftime("%Y-%m-%d 00:00:00")
+
+    with get_conn() as conn:
+        total_users = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+        admin_users = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").fetchone()["cnt"]
+        suspended_users = conn.execute("SELECT COUNT(*) AS cnt FROM users WHERE is_active = 0").fetchone()["cnt"]
+        active_today = conn.execute(
+            "SELECT COUNT(DISTINCT user_id) AS cnt FROM usage_logs WHERE created_at >= ?",
+            (f"{today_prefix} 00:00:00",),
+        ).fetchone()["cnt"]
+        active_7d = conn.execute(
+            """
+            SELECT COUNT(DISTINCT id) AS cnt FROM (
+                SELECT user_id AS id FROM usage_logs WHERE created_at >= ?
+                UNION
+                SELECT id FROM users WHERE last_login_at >= ?
+            )
+            """,
+            (seven_days_ago, seven_days_ago),
+        ).fetchone()["cnt"]
+        total_conversations = conn.execute("SELECT COUNT(*) AS cnt FROM conversations").fetchone()["cnt"]
+        total_messages = conn.execute("SELECT COUNT(*) AS cnt FROM messages").fetchone()["cnt"]
+        total_briefs = conn.execute("SELECT COUNT(*) AS cnt FROM briefs").fetchone()["cnt"]
+        cached_deep_dives = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM briefs WHERE deep_dive_json IS NOT NULL"
+        ).fetchone()["cnt"]
+        today_total_requests = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM usage_logs WHERE created_at >= ?",
+            (f"{today_prefix} 00:00:00",),
+        ).fetchone()["cnt"]
+        today_byok_requests = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM usage_logs WHERE used_byok = 1 AND created_at >= ?",
+            (f"{today_prefix} 00:00:00",),
+        ).fetchone()["cnt"]
+        total_byok_keys = conn.execute("SELECT COUNT(*) AS cnt FROM user_api_keys").fetchone()["cnt"]
+
+        top_models_rows = conn.execute(
+            """
+            SELECT COALESCE(model, 'unknown') AS model, COUNT(*) AS cnt
+            FROM usage_logs
+            GROUP BY model
+            ORDER BY cnt DESC
+            LIMIT 8
+            """
+        ).fetchall()
+
+        daily_usage_rows = conn.execute(
+            """
+            SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt
+            FROM usage_logs
+            WHERE created_at >= ?
+            GROUP BY day
+            """,
+            (seven_days_ago,),
+        ).fetchall()
+        daily_signup_rows = conn.execute(
+            """
+            SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS cnt
+            FROM users
+            WHERE created_at >= ?
+            GROUP BY day
+            """,
+            (seven_days_ago,),
+        ).fetchall()
+
+    usage_by_day = {r["day"]: r["cnt"] for r in daily_usage_rows}
+    signups_by_day = {r["day"]: r["cnt"] for r in daily_signup_rows}
+    daily_activity: list[dict[str, Any]] = []
+    for offset in range(6, -1, -1):
+        day_str = (now_utc - timedelta(days=offset)).strftime("%Y-%m-%d")
+        daily_activity.append(
+            {
+                "day": day_str,
+                "label": (now_utc - timedelta(days=offset)).strftime("%b %d"),
+                "requests": usage_by_day.get(day_str, 0),
+                "signups": signups_by_day.get(day_str, 0),
+            }
+        )
+
+    return {
+        "users": {
+            "total": total_users,
+            "admins": admin_users,
+            "suspended": suspended_users,
+            "active_today": active_today,
+            "active_7d": active_7d,
+        },
+        "content": {
+            "conversations": total_conversations,
+            "messages": total_messages,
+            "briefs": total_briefs,
+            "cached_deep_dives": cached_deep_dives,
+        },
+        "usage": {
+            "today_total": today_total_requests,
+            "today_byok": today_byok_requests,
+            "today_server": max(0, today_total_requests - today_byok_requests),
+            "byok_keys_stored": total_byok_keys,
+        },
+        "top_models": [{"model": r["model"], "count": r["cnt"]} for r in top_models_rows],
+        "daily_activity": daily_activity,
+    }
+
+
+def admin_list_users(
+    *,
+    query: str | None = None,
+    role: str | None = None,
+    status: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    clauses: list[str] = []
+    params: list[Any] = [f"{today_prefix} 00:00:00"]
+
+    if query and query.strip():
+        like = f"%{query.strip()}%"
+        clauses.append("(u.email LIKE ? OR u.display_name LIKE ?)")
+        params.extend([like, like])
+    if role in {"user", "admin"}:
+        clauses.append("u.role = ?")
+        params.append(role)
+    if status == "active":
+        clauses.append("u.is_active = 1")
+    elif status == "suspended":
+        clauses.append("u.is_active = 0")
+
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT u.id, u.email, u.display_name, u.role, u.is_active,
+                   u.created_at, u.last_login_at,
+                   (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.id) AS conversation_count,
+                   (SELECT COUNT(*) FROM user_briefs ub WHERE ub.user_id = u.id AND ub.bookmarked = 1) AS bookmark_count,
+                   (SELECT COUNT(*) FROM user_api_keys k WHERE k.user_id = u.id) AS byok_count,
+                   (SELECT COUNT(*) FROM usage_logs ul WHERE ul.user_id = u.id) AS total_requests,
+                   (SELECT COUNT(*) FROM usage_logs ul WHERE ul.user_id = u.id AND ul.action = 'research' AND ul.used_byok = 0 AND ul.created_at >= ?) AS today_research_used
+            FROM users u
+            {where}
+            ORDER BY u.created_at DESC, u.id DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def admin_update_user(
+    user_id: int,
+    *,
+    role: str | None = None,
+    is_active: bool | None = None,
+) -> dict[str, Any] | None:
+    fields: list[str] = []
+    params: list[Any] = []
+    if role in {"user", "admin"}:
+        fields.append("role = ?")
+        params.append(role)
+    if is_active is not None:
+        fields.append("is_active = ?")
+        params.append(1 if is_active else 0)
+    if not fields:
+        return get_user_by_id(user_id)
+
+    params.append(user_id)
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE users SET {', '.join(fields)} WHERE id = ?",
+            params,
+        )
+        if cur.rowcount == 0:
+            return None
+        # Immediately invalidate all sessions if account is suspended
+        if is_active is False:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        row = conn.execute(
+            "SELECT id, email, display_name, role, is_active, created_at, last_login_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def admin_revoke_user_sessions(user_id: int) -> int:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    return cur.rowcount
+
+
+def admin_delete_user(user_id: int) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    return cur.rowcount > 0

@@ -402,5 +402,104 @@ class AbiyeAgentMultiUserApiTests(unittest.TestCase):
             self.assertIn("Server-Sent Events", body)
 
 
+    def test_admin_dashboard_user_management_and_rbac(self) -> None:
+        with (
+            TestClient(main.app) as admin_client,
+            TestClient(main.app) as user_client,
+        ):
+            admin_data = self._register_user(admin_client, "admin@abiye.test", display_name="Admin")
+            admin_id = admin_data["user"]["id"]
+            user_data = self._register_user(user_client, "alice@abiye.test", display_name="Alice")
+            alice_id = user_data["user"]["id"]
+
+            # Non-admin receives 403 on all admin routes
+            self.assertEqual(user_client.get("/api/admin/overview").status_code, 403)
+            self.assertEqual(user_client.get("/api/admin/users").status_code, 403)
+            self.assertEqual(user_client.get("/api/admin/settings").status_code, 403)
+
+            # Admin receives overview KPIs, 7-day activity, and top models
+            ov = admin_client.get("/api/admin/overview")
+            self.assertEqual(ov.status_code, 200)
+            ov_json = ov.json()
+            self.assertEqual(ov_json["users"]["total"], 2)
+            self.assertEqual(ov_json["users"]["admins"], 1)
+            self.assertEqual(len(ov_json["daily_activity"]), 7)
+            self.assertIn("top_models", ov_json)
+
+            # Admin cannot suspend, demote, or delete self
+            self.assertEqual(
+                admin_client.patch(f"/api/admin/users/{admin_id}", json={"is_active": False}).status_code,
+                400,
+            )
+            self.assertEqual(
+                admin_client.patch(f"/api/admin/users/{admin_id}", json={"role": "user"}).status_code,
+                400,
+            )
+            self.assertEqual(admin_client.delete(f"/api/admin/users/{admin_id}").status_code, 400)
+
+            # Suspending Alice invalidates her active session and blocks login
+            susp = admin_client.patch(f"/api/admin/users/{alice_id}", json={"is_active": False})
+            self.assertEqual(susp.status_code, 200)
+            self.assertEqual(susp.json()["is_active"], 0)
+            self.assertEqual(user_client.get("/api/auth/me").status_code, 401)
+            blocked_login = user_client.post(
+                "/api/auth/login",
+                json={"email": "alice@abiye.test", "password": "StrongPass123!"},
+            )
+            self.assertEqual(blocked_login.status_code, 403)
+
+            # Reactivating Alice restores login
+            react = admin_client.patch(f"/api/admin/users/{alice_id}", json={"is_active": True})
+            self.assertEqual(react.status_code, 200)
+            self.assertEqual(react.json()["is_active"], 1)
+            ok_login = user_client.post(
+                "/api/auth/login",
+                json={"email": "alice@abiye.test", "password": "StrongPass123!"},
+            )
+            self.assertEqual(ok_login.status_code, 200)
+
+            # Revoke sessions clears active session
+            rev = admin_client.post(f"/api/admin/users/{alice_id}/revoke-sessions")
+            self.assertEqual(rev.status_code, 200)
+            self.assertGreaterEqual(rev.json()["revoked"], 1)
+            self.assertEqual(user_client.get("/api/auth/me").status_code, 401)
+
+            # Live settings override disables registration & updates quotas
+            s_patch = admin_client.patch(
+                "/api/admin/settings",
+                json={
+                    "allow_registration": False,
+                    "daily_research_quota": 5,
+                    "daily_sync_quota": 3,
+                    "daily_deep_dive_quota": 4,
+                },
+            )
+            self.assertEqual(s_patch.status_code, 200)
+            self.assertFalse(s_patch.json()["allow_registration"])
+            self.assertEqual(s_patch.json()["daily_research_quota"], 5)
+            self.assertFalse(admin_client.get("/api/health").json()["registration_enabled"])
+            closed = user_client.post(
+                "/api/auth/register",
+                json={"email": "new@abiye.test", "password": "StrongPass123!", "display_name": "New"},
+            )
+            self.assertEqual(closed.status_code, 403)
+
+            # Admin can delete user
+            del_res = admin_client.delete(f"/api/admin/users/{alice_id}")
+            self.assertEqual(del_res.status_code, 200)
+            self.assertEqual(admin_client.get("/api/admin/overview").json()["users"]["total"], 1)
+
+    def test_bootstrap_admin_seed_is_idempotent(self) -> None:
+        pw_hash = auth.hash_password("SeededAdminPass123!")
+        first = db.ensure_admin_seed("seeded@abiye.test", pw_hash, "Seeded Admin")
+        self.assertIsNotNone(first)
+        self.assertEqual(first["role"], "admin")
+        second = db.ensure_admin_seed("seeded@abiye.test", pw_hash, "Seeded Admin")
+        self.assertIsNone(second)
+        users = db.admin_list_users()
+        self.assertEqual(len(users), 1)
+        self.assertEqual(users[0]["email"], "seeded@abiye.test")
+
+
 if __name__ == "__main__":
     unittest.main()
